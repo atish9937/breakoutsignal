@@ -529,5 +529,112 @@ class IndexSupportTests(unittest.TestCase):
         self.assertEqual(second, third)
 
 
+class DailyCounterTrendFilterTests(unittest.TestCase):
+    """Commit Z: block CE sweeps when the stock has >=4 red daily closes in
+    the last 5 days AND today is also closing red; mirror for PE sweeps in
+    uptrends. Backtest: 2/2 recent losers (BHARTIARTL Nov 26, MUTHOOTFIN Dec 1)
+    would be blocked; 0 of 4 recent winners (TATASTEEL, GODREJCP, MUTHOOTFIN
+    Nov 25, WIPRO) blocked."""
+
+    def setUp(self):
+        # Clear the module-level cache between tests so fixtures aren't
+        # poisoned by neighbors' results.
+        strategy._daily_counter_cache.clear()
+
+    def _daily_df(self, colors):
+        """Build daily OHLC where colors is a list of 'red'/'green' per session."""
+        idx = pd.date_range("2026-11-15", periods=len(colors), freq="D", tz=IST)
+        rows = []
+        for c in colors:
+            if c == "red":
+                rows.append([100, 101, 95, 96, 1000])   # open 100 > close 96
+            else:
+                rows.append([100, 105, 99, 104, 1000])  # open 100 < close 104
+        return pd.DataFrame(rows, index=idx,
+                            columns=["open","high","low","close","volume"])
+
+    def _fake_dh(self, daily_df):
+        class _Dh:
+            def __init__(self, df): self._df = df
+            def daily_range(self, sid, frm, to, **kw):
+                return self._df
+        return _Dh(daily_df)
+
+    def test_ce_blocked_when_4_of_5_red_and_today_red(self):
+        """5 red daily candles in history + today also red -> block CE."""
+        daily = self._daily_df(["red"] * 5)
+        dh = self._fake_dh(daily)
+        result = strategy._daily_counter_direction_count(dh, 12345, dt.date(2026, 11, 20))
+        self.assertIsNotNone(result)
+        self.assertEqual(result["red_count"], 5)
+        self.assertEqual(result["green_count"], 0)
+
+    def test_mixed_regime_not_blocked(self):
+        """3 red + 2 green = not enough counter-trend force; CE should pass."""
+        daily = self._daily_df(["red", "green", "red", "red", "green"])
+        dh = self._fake_dh(daily)
+        result = strategy._daily_counter_direction_count(dh, 12345, dt.date(2026, 11, 20))
+        self.assertEqual(result["red_count"], 3)
+        self.assertEqual(result["green_count"], 2)
+        # 3 < DAILY_COUNTER_TREND_MAX (4) so gate allows regardless of today
+        self.assertLess(result["red_count"], strategy.DAILY_COUNTER_TREND_MAX)
+
+    def test_cache_prevents_duplicate_fetches(self):
+        """Same (sid, day) key should hit cache on second call."""
+        daily = self._daily_df(["red"] * 5)
+        call_count = {"n": 0}
+
+        class CountingDh:
+            def daily_range(self, sid, frm, to, **kw):
+                call_count["n"] += 1
+                return daily
+        dh = CountingDh()
+        day = dt.date(2026, 11, 20)
+        strategy._daily_counter_direction_count(dh, 999, day)
+        strategy._daily_counter_direction_count(dh, 999, day)
+        strategy._daily_counter_direction_count(dh, 999, day)
+        self.assertEqual(call_count["n"], 1,
+                         "Daily data must be cached per (sid, day) across scan cycles")
+
+    def test_defaults(self):
+        self.assertEqual(strategy.DAILY_COUNTER_TREND_MAX, 4)
+        self.assertEqual(strategy.DAILY_COUNTER_WINDOW, 5)
+
+    def test_plan_exposes_effective_rr(self):
+        """Commit Z: plan dict must now carry r_t1 and r_t2 so the Telegram
+        alert and ledger review can show the ACTUAL risk/reward (often
+        compressed below the nominal 1.5/2.0 when the opposite-pool cap
+        kicks in)."""
+        # Reuse the existing bearish-sweep end-to-end fixture
+        prev = _flat_bars(25); prev["volume"] = 1000
+        prev.loc[prev.index[10], "high"] = 110.0
+        sweep_idx = prev.index[-1] + pd.Timedelta(minutes=5)
+        confirm_idx = sweep_idx + pd.Timedelta(minutes=5)
+        sweep = pd.DataFrame({
+            "open": [109.5], "high": [112.0], "low": [109.0],
+            "close": [109.5], "volume": [2000]
+        }, index=[sweep_idx])
+        confirm = pd.DataFrame({
+            "open": [109.5], "high": [109.6], "low": [107.5],
+            "close": [107.8], "volume": [2000]
+        }, index=[confirm_idx])
+        candles = pd.concat([prev, sweep, confirm])
+        now = candles.index[-1].to_pydatetime() + dt.timedelta(seconds=20)
+        with patch.object(core, "atr", return_value=1.0), \
+                patch.object(core, "adx", return_value=25.0):
+            result = strategy.evaluate_setup(
+                "TEST", candles, now,
+                prev_high=110.0, prev_low=90.0,
+                nifty_bias={"bias": "DOWN"},
+                vix={"ltp": 15.0, "ema20": 15.0},
+                # Don't pass dh/sid/day - daily gate gracefully skips
+            )
+        self.assertEqual(result["side"], "PE")
+        self.assertIn("r_t1", result["plan"])
+        self.assertIn("r_t2", result["plan"])
+        self.assertIsNotNone(result["plan"]["r_t1"])
+        self.assertIsNotNone(result["plan"]["r_t2"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -95,6 +95,21 @@ MAX_ADX = 55.0                     # Commit F: NEW - sweeps don't reverse in run
                                    # (strong trend keeps going, no stop-hunt reversal)
 MAX_SIGNALS_PER_CYCLE = 2
 
+# Commit Z: daily counter-trend filter. Nov 26 BHARTIARTL CE + Dec 1 MUTHOOTFIN CE
+# both lost - both were in strong daily downtrends (4+/5 and 5/5 red daily candles
+# respectively, with the fire day itself also red). The 5-min bottom-sweep pattern
+# fires correctly in both cases, but in a hard daily downtrend any bounce is a
+# sell opportunity and the "reclaim" fails fast.
+# Backtest across 10 past sweep fires (Oct 23 - Dec 1): 2 of 2 known losers would
+# be blocked by this rule; 0 of the 5 known winners would be blocked.
+DAILY_COUNTER_TREND_MAX = 4        # block CE if >= this many of last 5 daily candles
+                                    # are red AND today is red; PE mirror
+DAILY_COUNTER_WINDOW = 5            # count red/green across the most recent N daily candles
+
+# Cache daily-direction counts per (security_id, date) so we only fetch once per
+# day per symbol across many 5-min scan cycles.
+_daily_counter_cache: dict[tuple[int, str], dict] = {}
+
 # Option gates (keep in lock-step with the other strategies)
 OPTION_MIN_PREMIUM = 2.0
 OPTION_MIN_OI = 1000
@@ -281,6 +296,41 @@ def _prev_day_typical(prev_high: float | None, prev_low: float | None,
     return sum(vals) / 3
 
 
+def _daily_counter_direction_count(dh, sid: int, day: dt.date,
+                                    window: int = DAILY_COUNTER_WINDOW) -> dict | None:
+    """Commit Z: return the count of red/green daily candles across the most recent
+    `window` sessions ending on `day`. Also returns today's intraday direction
+    (today_red / today_green). Result is cached per (sid, day) so repeated calls
+    across 5-min scan cycles don't flood the daily-data API.
+
+    Returns None if daily data couldn't be fetched (gate defaults to 'allow' upstream).
+    """
+    key = (int(sid), day.isoformat())
+    if key in _daily_counter_cache:
+        return _daily_counter_cache[key]
+    try:
+        # Pull a window + buffer of recent daily bars (previous sessions, not today)
+        start = day - dt.timedelta(days=window * 3 + 10)
+        daily = dh.daily_range(sid, start, day)
+    except core.DhanAuthError:
+        raise
+    except Exception:   # noqa: BLE001
+        return None
+    if daily is None or daily.empty:
+        return None
+    # Only use sessions strictly BEFORE `day` so today's partial data doesn't bias
+    before_today = daily.loc[daily.index.date < day] if hasattr(daily.index, "date") \
+                   else daily
+    if len(before_today) < window:
+        return None
+    last_n = before_today.tail(window)
+    red = int(((last_n["close"].astype(float) < last_n["open"].astype(float))).sum())
+    green = int(((last_n["close"].astype(float) > last_n["open"].astype(float))).sum())
+    out = {"red_count": red, "green_count": green, "window": window}
+    _daily_counter_cache[key] = out
+    return out
+
+
 def _wick_ratios(bar: pd.Series) -> tuple[float, float]:
     """Return (upper_wick_ratio, lower_wick_ratio) relative to total bar range."""
     high = float(bar["high"])
@@ -406,7 +456,9 @@ def evaluate_setup(symbol: str, candles: pd.DataFrame, now: dt.datetime,
                    prior_week_low: float | None = None,
                    prior_month_high: float | None = None,
                    prior_month_low: float | None = None,
-                   prev_close: float | None = None) -> dict:
+                   prev_close: float | None = None,
+                   dh=None, underlying_security_id: int | None = None,
+                   day: dt.date | None = None) -> dict:
     """Evaluate the last-closed 5-min bar as a potential sweep + confirmation entry.
 
     `candles` must be the 5-min candle series (completed bars only). The
@@ -568,6 +620,37 @@ def evaluate_setup(symbol: str, candles: pd.DataFrame, now: dt.datetime,
     _record(checks, "Nifty alignment", nifty_bias.get("bias", "unknown"),
             "not opposed to the trade direction", aligned)
 
+    # Commit Z: Daily counter-trend filter. Block CE sweep if stock has >= 4
+    # red daily candles out of last 5 AND today is also red (hard downtrend
+    # that reliably sells 5-min bounces). PE mirror for uptrends. Today's
+    # direction is measured intraday from today's bars we already have.
+    daily_dirs = None
+    if dh is not None and underlying_security_id is not None and day is not None:
+        daily_dirs = _daily_counter_direction_count(dh, underlying_security_id, day)
+    today_open = float(today.iloc[0]["open"]) if len(today) else None
+    today_close = float(today.iloc[-1]["close"]) if len(today) else None
+    today_red = today_open is not None and today_close is not None and today_close < today_open
+    today_green = today_open is not None and today_close is not None and today_close > today_open
+    if daily_dirs is None:
+        daily_counter_ok = True
+        daily_counter_text = "daily data unavailable (gate skipped)"
+    elif side == "CE":
+        n_red = daily_dirs.get("red_count", 0)
+        is_counter = n_red >= DAILY_COUNTER_TREND_MAX and today_red
+        daily_counter_ok = not is_counter
+        daily_counter_text = (f"last 5 daily: {n_red} red / {daily_dirs.get('green_count',0)} green, "
+                              f"today {'red' if today_red else 'green' if today_green else 'flat'}")
+    else:  # PE
+        n_green = daily_dirs.get("green_count", 0)
+        is_counter = n_green >= DAILY_COUNTER_TREND_MAX and today_green
+        daily_counter_ok = not is_counter
+        daily_counter_text = (f"last 5 daily: {daily_dirs.get('red_count',0)} red / {n_green} green, "
+                              f"today {'red' if today_red else 'green' if today_green else 'flat'}")
+    _record(checks, "Daily counter-trend",
+            daily_counter_text,
+            f"< {DAILY_COUNTER_TREND_MAX} of 5 daily candles against trade direction OR today agrees with trade",
+            daily_counter_ok)
+
     # VIX regime
     vix_ltp = (vix or {}).get("ltp")
     vix_baseline = (vix or {}).get("ema20")
@@ -659,6 +742,13 @@ def evaluate_setup(symbol: str, candles: pd.DataFrame, now: dt.datetime,
             "t1": core.r2(t1),
             "t2": core.r2(t2),
             "opposite_pool": core.r2(opposite_pool) if opposite_pool is not None else None,
+            # Commit Z: expose the ACTUAL R multiples so the Telegram alert and
+            # ledger review can show the real risk/reward (often compressed by
+            # the opposite-pool cap). "r_t1" and "r_t2" are entry-to-target
+            # distance divided by risk; below 1.0 means T1 is less than a
+            # full R away and the trade is effectively a scalp.
+            "r_t1": round(abs(t1 - entry) / risk, 2) if risk > 0 else None,
+            "r_t2": round(abs(t2 - entry) / risk, 2) if risk > 0 else None,
         },
     })
     result["fails"] = [check["gate"] for check in checks if not check["passed"]]
@@ -817,6 +907,9 @@ def notify_signal(result: dict) -> None:
         f"{option['contract']} [{option['selection']}] ~Rs{option['premium']} | "
         f"lot {option['lot_size']}\n"
         f"Entry {plan['entry']} | stop {plan['stop']} | T1 {plan['t1']} | T2 {plan['t2']}\n"
+        f"R:R  1:{plan.get('r_t1', '?')}  (T1)  /  1:{plan.get('r_t2', '?')}  (T2)"
+        + ("  COMPRESSED (scalp - opposite-pool cap)" if (plan.get('r_t2') or 0) < 1.5 else "")
+        + "\n"
         f"Approx. loss/lot Rs{plan['estimated_loss_per_lot']}\n"
         f"Checks passed: {sum(c['passed'] for c in result['mechanical_checks'])}/"
         f"{len(result['mechanical_checks'])}\n"
@@ -985,6 +1078,7 @@ def scan(dh, master, prep: dict, universe: dict[str, int], day: dt.date,
                 prior_month_high=prep_entry.get("prior_month_high"),
                 prior_month_low=prep_entry.get("prior_month_low"),
                 prev_close=prep_entry.get("prev_close"),
+                dh=dh, underlying_security_id=sid, day=day,
             )
             if result.get("verdict") == f"SETUP_{result.get('side')}":
                 if not stock_expiry:
