@@ -325,6 +325,86 @@ class TradePerformanceTests(unittest.TestCase):
         # Commit X: caption must also surface net rupees inline. (11.5 - 10.2) * 50 = Rs65
         self.assertIn("+Rs65", caption)
 
+    def test_commit_aa_swing_pnl_from_paper_option_positions(self):
+        """Commit AA: swing P&L in Telegram caption must come from
+        paper_option_positions (where it has actually been recorded all along)
+        NOT from the next_session_outcome field in candidate jsonl (which was
+        never populated in production). A resolved swing exit on this session
+        must show up as "Swing W/R (+/-Rs...)" in the caption."""
+        # Insert a resolved swing_option position that exited today with +Rs5130
+        # (matches the real BEL Dec 3 2026 win we observed in review).
+        self.connection.execute(
+            """
+            INSERT INTO paper_option_positions (
+                strategy, entry_date, symbol, side, underlying_security_id,
+                option_security_id, option_segment, option_instrument,
+                option_expiry, option_strike, option_lot_size,
+                entry_at, entry_underlying, stop_price, target_price,
+                entry_bid, entry_ask, entry_ltp,
+                max_hold_sessions, status, exit_at, exit_reason,
+                exit_underlying, exit_bid, exit_ask,
+                premium_pnl_per_lot, pnl_basis, created_at, updated_at
+            ) VALUES (
+                'swing_option', '2026-10-20', 'BEL', 'CE', 999, 888, 'NSE_FNO', 'OPTSTK',
+                '2026-12-29', 420.0, 1425,
+                '2026-10-19T09:30:00+05:30', 418.0, 394.0, 454.0,
+                16.4, 16.5, 16.45,
+                3, 'time_exit', ?, 'max hold / no weekend carry',
+                424.0, 20.1, 20.2,
+                5130.0, 'entry ask to exit bid snapshot', ?, ?
+            )
+            """,
+            (f"{SESSION.isoformat()}T15:00:00+05:30",
+             dt.datetime.now(dt.timezone.utc).isoformat(),
+             dt.datetime.now(dt.timezone.utc).isoformat()),
+        )
+        self.connection.commit()
+        generated_at = dt.datetime(2026, 10, 21, 15, 10, tzinfo=IST)
+        with patch.object(performance, "send_html_report", return_value="42") as send:
+            performance.finalize_day(
+                self.connection, SESSION, self.root, "token", "chat", generated_at
+            )
+        caption = send.call_args.args[3]
+        self.assertIn("Swing 1/1 (+Rs5,130)", caption,
+                      f"Expected swing row in caption with Rs5,130 win; got: {caption}")
+
+    def test_commit_aa_losing_swing_shows_negative_rupees(self):
+        """Mirror: losing swing exit today must show negative rupees inline."""
+        self.connection.execute(
+            """
+            INSERT INTO paper_option_positions (
+                strategy, entry_date, symbol, side, underlying_security_id,
+                option_security_id, option_segment, option_instrument,
+                option_expiry, option_strike, option_lot_size,
+                entry_at, entry_underlying, stop_price, target_price,
+                entry_bid, entry_ask, entry_ltp,
+                max_hold_sessions, status, exit_at, exit_reason,
+                exit_underlying, exit_bid, exit_ask,
+                premium_pnl_per_lot, pnl_basis, created_at, updated_at
+            ) VALUES (
+                'swing_option', '2026-10-18', 'HDFCLIFE', 'CE', 999, 888, 'NSE_FNO', 'OPTSTK',
+                '2026-12-29', 600.0, 1100,
+                '2026-10-18T09:30:00+05:30', 595.0, 570.0, 640.0,
+                35.9, 36.1, 36.0,
+                3, 'time_exit', ?, 'max hold / no weekend carry',
+                585.0, 20.6, 20.7,
+                -17050.0, 'entry ask to exit bid snapshot', ?, ?
+            )
+            """,
+            (f"{SESSION.isoformat()}T15:00:00+05:30",
+             dt.datetime.now(dt.timezone.utc).isoformat(),
+             dt.datetime.now(dt.timezone.utc).isoformat()),
+        )
+        self.connection.commit()
+        generated_at = dt.datetime(2026, 10, 21, 15, 10, tzinfo=IST)
+        with patch.object(performance, "send_html_report", return_value="42") as send:
+            performance.finalize_day(
+                self.connection, SESSION, self.root, "token", "chat", generated_at
+            )
+        caption = send.call_args.args[3]
+        self.assertIn("Swing 0/1 (-Rs17,050)", caption,
+                      f"Expected losing swing row in caption; got: {caption}")
+
     def test_commit_y_caption_shows_rupee_pnl_for_paper_trade_strategies(self):
         """Commit Y: non-15m strategies (breakout/trend/sweep/ORB/ema_retest)
         resolved via paper_trades + option 1-min candle archive must also

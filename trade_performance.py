@@ -1290,29 +1290,37 @@ def finalize_day(
         if s.get("status") == "paper_exit_signal_sent"
     )
 
-    # Commit V: swing_option post-trigger P&L tracking. Count *resolved*
-    # outcomes (target_hit / stop_hit / forced_exit) from any
-    # swing_option_candidates_*.json file; "wins" are target_hit OR
-    # forced_exit with pnl_r > 0. "Trigger confirmed" alone is NOT a win.
-    import pathlib as _pl
+    # Commit AA: read swing_option P&L from paper_option_positions where
+    # option_positions.advance_swing_positions() has actually been recording
+    # ask->bid outcomes all along. Commit V's `next_session_outcome` field
+    # was never populated in production (0 across 25 candidates spanning
+    # Oct-Dec 2026 while paper_option_positions had 11 resolved rows),
+    # so the Telegram caption was silently showing "Swing 0/0" every day
+    # while real swing P&L sat in the ledger. This fix reads the real
+    # source for the session.
+    #
+    # A swing position "belongs to" this session if its EXIT happened on
+    # this date (so today's swing wins/losses show up in today's report).
     swing_resolved = swing_wins = 0
+    swing_net_rupees = 0.0
     try:
-        for p in _pl.Path(report_dir).glob("swing_option_candidates_*.json"):
-            try:
-                rep = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            for cand in rep.get("candidates", []):
-                outcome = cand.get("next_session_outcome")
-                if not outcome:
-                    continue
-                swing_resolved += 1
-                pnl_r = outcome.get("pnl_r")
-                if outcome.get("status") == "target_hit":
-                    swing_wins += 1
-                elif outcome.get("status") == "forced_exit" and isinstance(pnl_r, (int, float)) and pnl_r > 0:
-                    swing_wins += 1
-    except Exception:  # noqa: BLE001
+        for r in connection.execute(
+            """
+            SELECT premium_pnl_per_lot
+            FROM paper_option_positions
+            WHERE strategy = 'swing_option'
+              AND status != 'open'
+              AND substr(exit_at, 1, 10) = ?
+              AND premium_pnl_per_lot IS NOT NULL
+            """,
+            (session_date.isoformat(),),
+        ):
+            swing_resolved += 1
+            pnl = r["premium_pnl_per_lot"]
+            swing_net_rupees += pnl
+            if pnl > 0:
+                swing_wins += 1
+    except sqlite3.Error:
         pass
 
     # Commit X: show 15m net rupees inline. Reuses Commit Y's _fmt_rupees so
@@ -1326,7 +1334,7 @@ def finalize_day(
         f"ORB {_wins_resolved('opening_range_breakout')}; "
         f"EMA_Retest {_wins_resolved('ema_retest')}; "
         f"15m {multiframe_wins}/{multiframe_resolved}{net_15m_tag}; "
-        f"Swing {swing_wins}/{swing_resolved}. "
+        f"Swing {swing_wins}/{swing_resolved}{_fmt_rupees(swing_net_rupees) if swing_resolved else ''}. "
         "Underlying-based tracking; no orders placed."
     )
     try:
