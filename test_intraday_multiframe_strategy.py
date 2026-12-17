@@ -363,5 +363,145 @@ class SymmetricTrendTests(unittest.TestCase):
         self.assertIsNone(side)
 
 
+class SRGateHelperTests(unittest.TestCase):
+    """Commit AB: unit tests for the S/R rejection gate's building blocks.
+    Fractal pivots, clustering, and proximity blocking - the three primitives
+    that make the gate work."""
+
+    def test_fractal_pivot_detection_finds_strict_local_maxima(self):
+        """A bar whose high is strictly > both N bars left AND N bars right is a
+        pivot HIGH. Mirror for pivot LOW. Order=3 is the default."""
+        idx = pd.date_range("2026-11-19 09:15", periods=9, freq="15min", tz=core.IST)
+        # High at index 3 should be a pivot (3 lower lefts + 3 lower rights)
+        df = pd.DataFrame({
+            "open":  [100, 100, 100, 100, 100, 100, 100, 100, 100],
+            "high":  [101, 102, 103, 110, 104, 103, 102, 101, 100],
+            "low":   [ 99,  98,  97,  99,  98,  97,  96,  95,  94],
+            "close": [100, 100, 100, 100, 100, 100, 100, 100, 100],
+            "volume":[1000]*9,
+        }, index=idx)
+        pivots = strategy._find_fractal_pivots(df, order=3)
+        # 110 is a pivot high at index 3; 94 at index 8 can't confirm (not
+        # enough right-side bars). 95 at index 7 similarly can't confirm.
+        # The strictly decreasing lows mean index 3 low (99) is NOT a pivot low.
+        highs_found = [p for p in pivots if p[1] == "high"]
+        self.assertIn((110.0, "high"), highs_found)
+
+    def test_fractal_pivot_needs_both_sides_strict(self):
+        """A bar tied with a neighbor is NOT a pivot (strict dominance required)."""
+        idx = pd.date_range("2026-11-19 09:15", periods=7, freq="15min", tz=core.IST)
+        df = pd.DataFrame({
+            "open":  [100]*7,
+            "high":  [100, 101, 102, 103, 103, 101, 100],   # 103 tied at indexes 3, 4
+            "low":   [ 99,  99,  99,  99,  99,  99,  99],
+            "close": [100]*7,
+            "volume":[1000]*7,
+        }, index=idx)
+        pivots = strategy._find_fractal_pivots(df, order=3)
+        self.assertEqual([p for p in pivots if p[1] == "high"], [])
+
+    def test_cluster_merges_levels_within_atr_tolerance(self):
+        """Two pivots within 0.30 * ATR should merge into one zone with 2 touches."""
+        raw = [(100.0, "high", 2), (100.2, "high", 2), (200.0, "high", 3)]
+        atr = 1.0   # tolerance = 0.3 * 1.0 = 0.3 points
+        zones = strategy._cluster_levels(raw, atr)
+        # 100.0 and 100.2 are within 0.3 -> one zone with 2 touches, strength 4
+        # 200.0 is a separate zone
+        self.assertEqual(len(zones), 2)
+        first = zones[0]
+        self.assertEqual(first["touches"], 2)
+        self.assertEqual(first["strength"], 4)
+        self.assertEqual(first["kind"], "high")
+
+    def test_entry_blocked_when_resistance_within_half_atr(self):
+        """CE entry within 0.5 * ATR BELOW a 2-touch resistance -> block."""
+        zones = [{"center": 105, "low": 104.8, "high": 105.2,
+                  "kind": "high", "touches": 2, "strength": 4}]
+        blocked, zone = strategy._entry_blocked_by_sr(
+            entry=104.5, side="CE", zones=zones, atr=1.0,
+        )
+        self.assertTrue(blocked)
+        self.assertIsNotNone(zone)
+
+    def test_entry_allowed_when_resistance_further_than_half_atr(self):
+        """CE entry MORE than 0.5 * ATR BELOW resistance -> allow (clean room)."""
+        zones = [{"center": 110, "low": 109.8, "high": 110.2,
+                  "kind": "high", "touches": 2, "strength": 4}]
+        blocked, _ = strategy._entry_blocked_by_sr(
+            entry=104.5, side="CE", zones=zones, atr=1.0,
+        )
+        self.assertFalse(blocked)
+
+    def test_weak_zone_does_not_block_despite_proximity(self):
+        """A 1-touch zone (below SR_MIN_TOUCHES=2) must NOT block entries even
+        if close - the strategy is designed around established S/R only."""
+        zones = [{"center": 105, "low": 104.8, "high": 105.2,
+                  "kind": "high", "touches": 1, "strength": 2}]
+        blocked, _ = strategy._entry_blocked_by_sr(
+            entry=104.5, side="CE", zones=zones, atr=1.0,
+        )
+        self.assertFalse(blocked)
+
+    def test_low_strength_zone_does_not_block(self):
+        """2 touches but strength < SR_MIN_STRENGTH=3 (e.g. two round-numbers at
+        weight 1 each) must NOT block - round numbers alone aren't enough."""
+        zones = [{"center": 105, "low": 104.8, "high": 105.2,
+                  "kind": "high", "touches": 2, "strength": 2}]
+        blocked, _ = strategy._entry_blocked_by_sr(
+            entry=104.5, side="CE", zones=zones, atr=1.0,
+        )
+        self.assertFalse(blocked)
+
+    def test_pe_side_mirrors_resistance_block_as_support_block(self):
+        """PE entry just above a strong SUPPORT zone -> block."""
+        zones = [{"center": 100, "low": 99.8, "high": 100.2,
+                  "kind": "low", "touches": 3, "strength": 5}]
+        blocked, _ = strategy._entry_blocked_by_sr(
+            entry=100.5, side="PE", zones=zones, atr=1.0,
+        )
+        self.assertTrue(blocked)
+
+    def test_commit_ab_defaults(self):
+        """Pin the Commit AB parameters so a future refactor can't silently
+        break the research-backed thresholds."""
+        self.assertEqual(strategy.SR_PIVOT_ORDER, 3)
+        self.assertEqual(strategy.SR_CLUSTER_ATR_FRAC, 0.30)
+        self.assertEqual(strategy.SR_MIN_TOUCHES, 2)
+        self.assertEqual(strategy.SR_MIN_STRENGTH, 3)
+        self.assertEqual(strategy.SR_PROXIMITY_ATR_FRAC, 0.50)
+        self.assertEqual(strategy.SR_DAILY_LOOKBACK_DAYS, 25)
+
+    def test_build_sr_map_combines_all_five_pools(self):
+        """_build_sr_map should pull from prev-day H/L, prior-week H/L, daily
+        pivots, today's 15m pivots, and round numbers. Verify a fixture
+        where several sources confluence produces a zone strong enough to
+        block entries."""
+        # Today: 15m bars with a clear local high at 105 (fractal pivot)
+        idx_today = pd.date_range("2026-11-19 09:15", periods=9, freq="15min", tz=core.IST)
+        today = pd.DataFrame({
+            "open":  [100]*9,
+            "high":  [101, 102, 103, 105, 104, 103, 102, 101, 100],
+            "low":   [ 99,  98,  97,  99,  98,  97,  96,  95,  94],
+            "close": [100]*9,
+            "volume":[1000]*9,
+        }, index=idx_today)
+        # Daily: no useful pivots
+        daily = pd.DataFrame(columns=["open","high","low","close","volume"])
+        # prev-day high at 105 (weight 3) + today's 15m pivot at 105 (weight 2)
+        # should cluster into one zone with strength 5 and touches 2
+        zones = strategy._build_sr_map(
+            today, daily,
+            prev_high=105.0, prev_low=95.0,
+            prior_week_high=None, prior_week_low=None,
+            atr=1.0,
+        )
+        # Find the zone containing 105
+        resistance_zones = [z for z in zones if abs(z["center"] - 105) <= 0.3 and z["kind"] == "high"]
+        self.assertTrue(resistance_zones, f"expected zone near 105; got zones {zones}")
+        strong = resistance_zones[0]
+        self.assertGreaterEqual(strong["strength"], 3)
+        self.assertGreaterEqual(strong["touches"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,7 +37,25 @@ PULLBACK_ATR = 0.35
 # only setups with enough intrabar movement to overcome premium decay.
 MIN_ATR15_FRAC_OF_CLOSE = 0.0015    # 0.15% of close - roughly 2x typical
                                      # option mid-to-ask spread at ATM
+
+# Commit AB: multi-timeframe S/R rejection gate. Dec 5-16 2026 showed a 23%
+# win rate on 15m across 30 trades (7W / 23L, net -Rs49,940). Pattern across
+# losers: entry fired within 0.2-0.4 ATR of a tested resistance (CE) or
+# support (PE) and market rejected. Research sources (LuxAlgo, fintech-
+# algorithms, ICT): quantify S/R using fractal pivots clustered in volatility-
+# adjusted bands, require >= 2 touches for "established", block entries
+# within proximity of any strong zone in the trade direction.
+SR_PIVOT_ORDER = 3                   # fractal: N bars left + N right (N=3 standard for 15m)
+SR_CLUSTER_ATR_FRAC = 0.30           # merge pivots within 0.30 * ATR into one zone
+SR_MIN_TOUCHES = 2                   # zone must have >= this many pivot touches
+SR_MIN_STRENGTH = 3                  # total weighted strength to count as "strong"
+SR_PROXIMITY_ATR_FRAC = 0.50         # block entry within this * ATR of next strong zone
+SR_DAILY_LOOKBACK_DAYS = 25          # daily pivots sourced from this window
+
 _hourly_cache: dict[tuple[str, int], tuple[pd.Timestamp, pd.DataFrame]] = {}
+# Commit AB: daily bars cached per (sid, session date) - fetched once per
+# session per symbol, reused across the 4 daily scan cycles.
+_daily_sr_cache: dict[tuple[int, str], pd.DataFrame] = {}
 
 
 def _completed(frame: pd.DataFrame, interval: int, now: dt.datetime) -> pd.DataFrame:
@@ -67,7 +85,189 @@ def _trend_side(daily: dict, hourly: pd.DataFrame, now: dt.datetime) -> str | No
     return None
 
 
-def _setup(symbol: str, side: str, candles: pd.DataFrame, now: dt.datetime) -> dict | None:
+def _find_fractal_pivots(bars: pd.DataFrame, order: int = SR_PIVOT_ORDER
+                          ) -> list[tuple[float, str]]:
+    """Commit AB: Williams-fractal pivot detection. A bar is a pivot HIGH if its
+    high is strictly greater than the highs of the `order` bars on either side;
+    pivot LOW is the mirror. Returns list of (price, 'high'|'low') for every
+    pivot CONFIRMED in `bars` (i.e. excludes the final `order` bars which
+    can't yet be confirmed one way or the other). order=3 is standard for 15m
+    bars per fractal-pivot literature (TA-Lib issue #371)."""
+    if bars is None or bars.empty or len(bars) < 2 * order + 1:
+        return []
+    highs = bars["high"].astype(float).to_numpy()
+    lows = bars["low"].astype(float).to_numpy()
+    pivots: list[tuple[float, str]] = []
+    for i in range(order, len(bars) - order):
+        left_hi = highs[i - order:i]
+        right_hi = highs[i + 1:i + order + 1]
+        if highs[i] > left_hi.max() and highs[i] > right_hi.max():
+            pivots.append((float(highs[i]), "high"))
+        left_lo = lows[i - order:i]
+        right_lo = lows[i + 1:i + order + 1]
+        if lows[i] < left_lo.min() and lows[i] < right_lo.min():
+            pivots.append((float(lows[i]), "low"))
+    return pivots
+
+
+def _cluster_levels(raw_levels: list[tuple[float, str, int]], atr: float,
+                     tolerance_frac: float = SR_CLUSTER_ATR_FRAC) -> list[dict]:
+    """Commit AB: cluster raw (price, kind, weight) tuples into zones within
+    `tolerance_frac * atr` of each other. Returns zone dicts with keys:
+      center     - mean price of contributing levels
+      low / high - zone edges (center +/- half-tolerance)
+      kind       - 'high' (resistance) or 'low' (support) - majority wins
+      touches    - count of raw levels in the zone
+      strength   - sum of weights of contributing levels
+
+    Clustering tolerance is volatility-adjusted (fraction of ATR) per
+    fintech-algorithms docs: 'Clustering in basis points rather than absolute
+    price is what makes the result meaningful across instruments.'"""
+    if not raw_levels or atr <= 0:
+        return []
+    tolerance = tolerance_frac * atr
+    sorted_levels = sorted(raw_levels, key=lambda x: x[0])
+    zones: list[dict] = []
+    current = [sorted_levels[0]]
+    for lvl in sorted_levels[1:]:
+        if lvl[0] - current[0][0] <= tolerance:
+            current.append(lvl)
+        else:
+            zones.append(_make_zone(current, tolerance))
+            current = [lvl]
+    zones.append(_make_zone(current, tolerance))
+    return zones
+
+
+def _make_zone(members: list[tuple[float, str, int]], tolerance: float) -> dict:
+    prices = [m[0] for m in members]
+    kinds = [m[1] for m in members]
+    weights = [m[2] for m in members]
+    center = sum(prices) / len(prices)
+    high_count = kinds.count("high")
+    low_count = kinds.count("low")
+    kind = "high" if high_count >= low_count else "low"
+    return {
+        "center": round(center, 4),
+        "low": round(center - tolerance / 2, 4),
+        "high": round(center + tolerance / 2, 4),
+        "kind": kind,
+        "touches": len(members),
+        "strength": sum(weights),
+    }
+
+
+def _build_sr_map(today_bars: pd.DataFrame, daily_bars: pd.DataFrame | None,
+                   prev_high: float | None, prev_low: float | None,
+                   prior_week_high: float | None, prior_week_low: float | None,
+                   atr: float) -> list[dict]:
+    """Commit AB: assemble raw S/R levels from 5 pools weighted by source
+    quality (research: ICT/SMC + fintech-algorithms), cluster into zones.
+
+      Weight 3: prev-day H/L (psychological + intraday anchor, visited ~70% of days)
+      Weight 2: prior-week H/L (weekly swing pivots)
+      Weight 2: daily swing pivots over last ~25 sessions (fractal N=3)
+      Weight 2: today's 15-min pivots (tactical rejections)
+      Weight 1: nearest round numbers (psychological magnet)
+
+    A zone's total strength is the sum of weights of levels in it. A zone
+    with >= SR_MIN_TOUCHES pivots AND >= SR_MIN_STRENGTH weight = 'strong'."""
+    raw: list[tuple[float, str, int]] = []
+    # Pool 1: prev-day H/L (weight 3)
+    if prev_high is not None:
+        raw.append((float(prev_high), "high", 3))
+    if prev_low is not None:
+        raw.append((float(prev_low), "low", 3))
+    # Pool 2: prior-week H/L (weight 2)
+    if prior_week_high is not None:
+        raw.append((float(prior_week_high), "high", 2))
+    if prior_week_low is not None:
+        raw.append((float(prior_week_low), "low", 2))
+    # Pool 3: daily swing pivots from the last ~25 sessions (weight 2)
+    if daily_bars is not None and not daily_bars.empty:
+        for price, kind in _find_fractal_pivots(daily_bars, order=SR_PIVOT_ORDER):
+            raw.append((price, kind, 2))
+    # Pool 4: today's 15-min swing pivots (weight 2 per touch)
+    if today_bars is not None and not today_bars.empty:
+        for price, kind in _find_fractal_pivots(today_bars, order=SR_PIVOT_ORDER):
+            raw.append((price, kind, 2))
+    # Pool 5: nearest round numbers (weight 1 each)
+    if today_bars is not None and not today_bars.empty:
+        ref_price = float(today_bars["close"].iloc[-1])
+        rn_above, rn_below = _nearest_round_numbers(ref_price)
+        raw.append((rn_above, "high", 1))
+        raw.append((rn_below, "low", 1))
+    return _cluster_levels(raw, atr)
+
+
+def _entry_blocked_by_sr(entry: float, side: str, zones: list[dict],
+                          atr: float,
+                          proximity_frac: float = SR_PROXIMITY_ATR_FRAC,
+                          min_touches: int = SR_MIN_TOUCHES,
+                          min_strength: int = SR_MIN_STRENGTH) -> tuple[bool, dict | None]:
+    """Commit AB: return (True, blocking_zone) if entry is within
+    proximity_frac * atr of a strong zone in the trade direction.
+    'Strong' = touches >= min_touches AND strength >= min_strength.
+
+    For CE: block if nearest strong RESISTANCE zone above entry is too close.
+    For PE: block if nearest strong SUPPORT zone below entry is too close."""
+    if not zones or atr <= 0:
+        return False, None
+    proximity = proximity_frac * atr
+    if side == "CE":
+        candidates = [z for z in zones
+                      if z["kind"] == "high"
+                      and z["touches"] >= min_touches
+                      and z["strength"] >= min_strength
+                      and z["low"] > entry]
+        if not candidates:
+            return False, None
+        nearest = min(candidates, key=lambda z: z["low"] - entry)
+        if (nearest["low"] - entry) < proximity:
+            return True, nearest
+    else:  # PE
+        candidates = [z for z in zones
+                      if z["kind"] == "low"
+                      and z["touches"] >= min_touches
+                      and z["strength"] >= min_strength
+                      and z["high"] < entry]
+        if not candidates:
+            return False, None
+        nearest = min(candidates, key=lambda z: entry - z["high"])
+        if (entry - nearest["high"]) < proximity:
+            return True, nearest
+    return False, None
+
+
+def _get_daily_bars(dh, security_id: int, day: dt.date,
+                    lookback: int = SR_DAILY_LOOKBACK_DAYS) -> pd.DataFrame | None:
+    """Commit AB: fetch stock's daily bars with per-session caching. Returns
+    None on any fetch error - the S/R gate falls back to allow in that case."""
+    key = (int(security_id), day.isoformat())
+    if key in _daily_sr_cache:
+        return _daily_sr_cache[key]
+    try:
+        start = day - dt.timedelta(days=lookback * 2)   # calendar buffer for weekends
+        daily = dh.daily_range(security_id, start, day)
+    except core.DhanAuthError:
+        raise
+    except Exception:   # noqa: BLE001
+        _daily_sr_cache[key] = None   # type: ignore[assignment]
+        return None
+    if daily is None or daily.empty:
+        _daily_sr_cache[key] = None   # type: ignore[assignment]
+        return None
+    # Trim to last `lookback` trading days
+    daily = daily.sort_index().tail(lookback)
+    _daily_sr_cache[key] = daily
+    return daily
+
+
+def _setup(symbol: str, side: str, candles: pd.DataFrame, now: dt.datetime,
+           daily_bars: pd.DataFrame | None = None,
+           prev_high: float | None = None, prev_low: float | None = None,
+           prior_week_high: float | None = None,
+           prior_week_low: float | None = None) -> dict | None:
     candles = _completed(candles, 15, now)
     if len(candles) < 30:
         return None
@@ -106,6 +306,26 @@ def _setup(symbol: str, side: str, candles: pd.DataFrame, now: dt.datetime) -> d
                      and (float(atr) / entry_price) >= MIN_ATR15_FRAC_OF_CLOSE)
     if not (trend and pullback and confirmed and volume_ratio >= 1.0
             and vwap_ok and risk > 0 and volatility_ok):
+        return None
+
+    # Commit AB: S/R rejection gate. Reject the fire if entry sits within
+    # SR_PROXIMITY_ATR_FRAC * ATR of a tested resistance (CE) / support (PE)
+    # that has at least SR_MIN_TOUCHES pivot touches AND SR_MIN_STRENGTH
+    # weighted score. The S/R map combines prev-day H/L, prior-week H/L,
+    # ~25-day daily swing pivots, today's 15-min pivots, and nearest round
+    # numbers. Research-backed (fintech-algorithms, LuxAlgo, ICT); addresses
+    # the Dec 5-16 2026 bleed pattern where 15m fired CE into a tested
+    # resistance that had rejected 2-3 times already.
+    today_bars = candles[candles.index.date == now.date()]
+    sr_zones = _build_sr_map(
+        today_bars, daily_bars,
+        prev_high, prev_low, prior_week_high, prior_week_low,
+        float(atr),
+    )
+    blocked, blocking_zone = _entry_blocked_by_sr(
+        entry_price, side, sr_zones, float(atr),
+    )
+    if blocked:
         return None
     raw_target = float(last["close"]) + sign * RISK_REWARD * risk
 
@@ -269,7 +489,20 @@ def scan(dh, master: pd.DataFrame, prep: dict, universe: dict[str, int],
             continue
         start_15m = current - dt.timedelta(days=15)
         candles = dh.intraday(security_id, start_15m, current, interval=15)
-        signal = _setup(symbol, side, candles, current)
+        # Commit AB: fetch daily bars + prev/prior-week H/L so the S/R
+        # rejection gate inside _setup() can build the level map. Daily
+        # fetch is per-session cached; prev-day H/L comes from prep dict
+        # (already populated by breakout_scanner.prepare).
+        daily_bars = _get_daily_bars(dh, security_id, day)
+        prep_entry = (prep.get("stocks") or {}).get(symbol) or {}
+        signal = _setup(
+            symbol, side, candles, current,
+            daily_bars=daily_bars,
+            prev_high=prep_entry.get("prev_high"),
+            prev_low=prep_entry.get("prev_low"),
+            prior_week_high=prep_entry.get("prior_week_high"),
+            prior_week_low=prep_entry.get("prior_week_low"),
+        )
         if not signal:
             continue
         # Commit K: 5-min sub-bar confirmation. The 15m scanner wakes at :05,
