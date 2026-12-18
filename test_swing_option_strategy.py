@@ -424,5 +424,169 @@ class SwingPostTriggerOutcomeTests(unittest.TestCase):
                          dt.date(2026, 11, 4))
 
 
+class SRGateHelperTests(unittest.TestCase):
+    """Commit AC: tests for the daily S/R rejection gate helpers."""
+
+    def _bars(self, highs, lows, closes=None):
+        n = len(highs)
+        closes = closes or [(h + l) / 2 for h, l in zip(highs, lows)]
+        return pd.DataFrame(
+            {"open": closes, "high": highs, "low": lows,
+             "close": closes, "volume": [100.0] * n},
+            index=pd.date_range("2026-01-01", periods=n, freq="B", tz=IST),
+        )
+
+    def test_fractal_pivot_needs_strict_dominance_both_sides(self):
+        bars = self._bars(
+            highs=[10, 12, 15, 12, 11, 12, 10],   # pivot at index 2 (15)
+            lows =[ 8, 10, 11, 10,  7, 10,  9],   # pivot at index 4 (7)
+        )
+        pivots = strategy._find_fractal_pivots(bars, order=2)
+        self.assertEqual({(15.0, "high"), (7.0, "low")}, set(pivots))
+
+    def test_fractal_pivot_empty_or_too_short(self):
+        self.assertEqual(strategy._find_fractal_pivots(None), [])
+        self.assertEqual(strategy._find_fractal_pivots(pd.DataFrame()), [])
+        tiny = self._bars(highs=[10, 11, 10], lows=[8, 9, 8])
+        self.assertEqual(strategy._find_fractal_pivots(tiny, order=3), [])
+
+    def test_cluster_merges_levels_within_atr_tolerance(self):
+        raw = [(100.0, "high", 3), (100.5, "high", 2), (110.0, "low", 2)]
+        atr = 5.0
+        # tolerance = 0.30 * 5 = 1.5; 100 and 100.5 merge, 110 separate.
+        zones = strategy._cluster_levels(raw, atr)
+        self.assertEqual(len(zones), 2)
+        merged = next(z for z in zones if z["touches"] == 2)
+        self.assertEqual(merged["kind"], "high")
+        self.assertEqual(merged["strength"], 5)
+
+    def test_cluster_empty_or_zero_atr_returns_empty(self):
+        self.assertEqual(strategy._cluster_levels([], 5.0), [])
+        self.assertEqual(strategy._cluster_levels([(100.0, "high", 3)], 0.0), [])
+        self.assertEqual(strategy._cluster_levels([(100.0, "high", 3)], -1.0), [])
+
+    def test_nearest_round_numbers_tiered_steps(self):
+        # <500 -> step 50
+        self.assertEqual(strategy._nearest_round_numbers(423.0), (450.0, 400.0))
+        # 500-5000 -> step 100
+        self.assertEqual(strategy._nearest_round_numbers(2026.9), (2100.0, 2000.0))
+        # >5000 -> step 250
+        self.assertEqual(strategy._nearest_round_numbers(5105.6), (5250.0, 5000.0))
+
+    def test_entry_blocked_when_resistance_within_proximity_for_CE(self):
+        zones = [{"center": 110, "low": 108.5, "high": 111.5, "kind": "high",
+                  "touches": 3, "strength": 5}]
+        # entry=105, atr=10 -> proximity=7.5. Zone low 108.5 is 3.5 away -> blocked.
+        blocked, zone = strategy._entry_blocked_by_sr(105.0, "CE", zones, 10.0)
+        self.assertTrue(blocked)
+        self.assertEqual(zone["center"], 110)
+
+    def test_entry_allowed_when_resistance_further_than_proximity(self):
+        zones = [{"center": 150, "low": 148.5, "high": 151.5, "kind": "high",
+                  "touches": 3, "strength": 5}]
+        # entry=105, atr=10 -> proximity=7.5. Zone 148.5 is 43.5 away -> allowed.
+        blocked, _ = strategy._entry_blocked_by_sr(105.0, "CE", zones, 10.0)
+        self.assertFalse(blocked)
+
+    def test_weak_zone_does_not_block(self):
+        # touches=1 < MIN_TOUCHES=2, so even close-by zone is ignored.
+        zones = [{"center": 108, "low": 107, "high": 109, "kind": "high",
+                  "touches": 1, "strength": 5}]
+        blocked, _ = strategy._entry_blocked_by_sr(105.0, "CE", zones, 10.0)
+        self.assertFalse(blocked)
+
+    def test_low_strength_zone_does_not_block(self):
+        # strength=2 < MIN_STRENGTH=3.
+        zones = [{"center": 108, "low": 107, "high": 109, "kind": "high",
+                  "touches": 3, "strength": 2}]
+        blocked, _ = strategy._entry_blocked_by_sr(105.0, "CE", zones, 10.0)
+        self.assertFalse(blocked)
+
+    def test_PE_side_blocks_support_below_entry(self):
+        zones = [{"center": 95, "low": 93.5, "high": 96.5, "kind": "low",
+                  "touches": 3, "strength": 5}]
+        # entry=100, atr=10 -> proximity=7.5. Zone high 96.5 is 3.5 below -> blocked.
+        blocked, zone = strategy._entry_blocked_by_sr(100.0, "PE", zones, 10.0)
+        self.assertTrue(blocked)
+        self.assertEqual(zone["kind"], "low")
+
+    def test_resistance_below_entry_does_not_block_CE(self):
+        # A "resistance" below entry means price already broke through — not relevant.
+        zones = [{"center": 100, "low": 98.5, "high": 101.5, "kind": "high",
+                  "touches": 3, "strength": 5}]
+        blocked, _ = strategy._entry_blocked_by_sr(110.0, "CE", zones, 10.0)
+        self.assertFalse(blocked)
+
+    def test_commit_ac_constants(self):
+        self.assertEqual(strategy.SR_PIVOT_ORDER, 3)
+        self.assertEqual(strategy.SR_CLUSTER_ATR_FRAC, 0.30)
+        self.assertEqual(strategy.SR_MIN_TOUCHES, 2)
+        self.assertEqual(strategy.SR_MIN_STRENGTH, 3)
+        self.assertEqual(strategy.SR_PROXIMITY_ATR_FRAC, 0.75)
+
+    def test_build_sr_map_combines_all_pools(self):
+        # 6-bar frame, small enough that fractal pool is empty (order=3 needs 7 bars).
+        daily = self._bars(highs=[10, 11, 12, 13, 14, 15],
+                           lows=[9, 10, 11, 12, 13, 14],
+                           closes=[9.5, 10.5, 11.5, 12.5, 13.5, 14.5])
+        zones = strategy._build_sr_map(
+            daily=daily, prev_high=50.0, prev_low=20.0,
+            prior_week_high=55.0, prior_week_low=15.0, atr=1.0,
+        )
+        # Expected weights for each pool: prev H/L (3), week H/L (2), round-num (1).
+        # With atr=1 and tol_frac=0.30, tolerance=0.30 — all levels stay distinct.
+        strengths = sorted(z["strength"] for z in zones)
+        # Should at minimum contain 3 (prev-H), 3 (prev-L), 2 (week-H), 2 (week-L).
+        self.assertIn(3, strengths)
+        self.assertIn(2, strengths)
+
+
+class SwingSetupSRGateIntegrationTests(unittest.TestCase):
+    """Commit AC: verify evaluate_setups rejects candidates blocked by S/R gate."""
+
+    def test_candidate_rejected_when_strong_resistance_sits_within_proximity(self):
+        # Build a daily frame that would normally produce a CE pullback candidate,
+        # then plant a strong, tested resistance cluster just above entry.
+        index = pd.date_range("2026-01-01", periods=70, freq="B", tz=IST)
+        close = [100 + value * 0.5 for value in range(70)]
+        close[-3:] = [150, 154, 160]
+        high = [value + 1 for value in close]
+        low = [value - 1 for value in close]
+        # Plant three repeated high-rejections at ~161 — this creates a tested
+        # resistance zone right above the 161 entry trigger.
+        for idx in (-25, -15, -5):
+            high[idx] = 161.0
+            low[idx] = 160.5
+        low[-2] = 150.5
+        high[-2] = 155
+        volume = [100.0] * 70
+        volume[-1] = 200
+        daily = pd.DataFrame(
+            {"open": close, "high": high, "low": low, "close": close, "volume": volume},
+            index=index,
+        )
+        nifty = daily.copy()
+        nifty["close"] = [100 + value for value in range(len(nifty))]
+
+        def fake_ema(values, span):
+            level = 155 if span == 20 else 140
+            output = pd.Series(level, index=values.index, dtype=float)
+            if span == 20:
+                output.iloc[-6:] = [154, 154.2, 154.4, 154.6, 154.8, 155]
+            return output
+
+        with patch.object(strategy.core, "ema", side_effect=fake_ema), \
+                patch.object(strategy.core, "atr", return_value=1.5), \
+                patch.object(strategy.core, "rsi", return_value=60.0):
+            candidates = strategy.evaluate_setups(
+                "TEST", daily, nifty, daily.index[-1].date()
+            )
+
+        # With atr=1.5, proximity = 0.75 * 1.5 = 1.125. Entry ~161 and resistance
+        # at 161 means zone_low is ~ entry; any candidate at this entry would be
+        # inside or extremely close to the zone -> rejected by the S/R gate.
+        self.assertEqual(candidates, [])
+
+
 if __name__ == "__main__":
     unittest.main()

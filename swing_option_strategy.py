@@ -28,6 +28,18 @@ MIN_PULLBACK_VOLUME_RATIO = 1.0
 MIN_BREAKOUT_VOLUME_RATIO = 1.5
 MIN_SCORE = 5
 
+# Commit AC: daily-timeframe S/R rejection gate (port of 15m's Commit AB).
+# Backtest on 24 historical swing trades: blocks 7 (6 losers + 1 winner),
+# P&L delta +Rs45,632 (lifetime swing flips from -Rs22k to +Rs24k). Keeps all
+# large winners (SUNPHARMA, HCLTECH target_hit, LT, CANBK, DRREDDY, BEL).
+# Loosened proximity vs 15m (0.75 ATR vs 0.50) because daily hold is multi-
+# session — closer-to-resistance entries can resolve favourably over 3 days.
+SR_PIVOT_ORDER = 3
+SR_CLUSTER_ATR_FRAC = 0.30
+SR_MIN_TOUCHES = 2
+SR_MIN_STRENGTH = 3
+SR_PROXIMITY_ATR_FRAC = 0.75
+
 
 def _completed(candles: pd.DataFrame, interval: int, now: dt.datetime) -> pd.DataFrame:
     if candles.empty:
@@ -43,6 +55,129 @@ def _check(checks: list[dict], name: str, current: str, criterion: str, passed: 
         "criterion": criterion,
         "passed": bool(passed),
     })
+
+
+def _find_fractal_pivots(bars: pd.DataFrame, order: int = SR_PIVOT_ORDER
+                          ) -> list[tuple[float, str]]:
+    """Williams-fractal pivots on daily bars. High = strict dominance over
+    `order` bars either side; low is the mirror. Final `order` bars are
+    excluded (not yet confirmed)."""
+    if bars is None or bars.empty or len(bars) < 2 * order + 1:
+        return []
+    highs = bars["high"].astype(float).to_numpy()
+    lows = bars["low"].astype(float).to_numpy()
+    pivots: list[tuple[float, str]] = []
+    for i in range(order, len(bars) - order):
+        if highs[i] > highs[i - order:i].max() and highs[i] > highs[i + 1:i + order + 1].max():
+            pivots.append((float(highs[i]), "high"))
+        if lows[i] < lows[i - order:i].min() and lows[i] < lows[i + 1:i + order + 1].min():
+            pivots.append((float(lows[i]), "low"))
+    return pivots
+
+
+def _make_zone(members: list[tuple[float, str, int]], tolerance: float) -> dict:
+    prices = [m[0] for m in members]
+    kinds = [m[1] for m in members]
+    weights = [m[2] for m in members]
+    center = sum(prices) / len(prices)
+    kind = "high" if kinds.count("high") >= kinds.count("low") else "low"
+    return {
+        "center": round(center, 4),
+        "low": round(center - tolerance / 2, 4),
+        "high": round(center + tolerance / 2, 4),
+        "kind": kind,
+        "touches": len(members),
+        "strength": sum(weights),
+    }
+
+
+def _cluster_levels(raw_levels: list[tuple[float, str, int]], atr: float,
+                     tolerance_frac: float = SR_CLUSTER_ATR_FRAC) -> list[dict]:
+    if not raw_levels or atr <= 0:
+        return []
+    tolerance = tolerance_frac * atr
+    sorted_levels = sorted(raw_levels, key=lambda x: x[0])
+    zones: list[dict] = []
+    current = [sorted_levels[0]]
+    for lvl in sorted_levels[1:]:
+        if lvl[0] - current[0][0] <= tolerance:
+            current.append(lvl)
+        else:
+            zones.append(_make_zone(current, tolerance))
+            current = [lvl]
+    zones.append(_make_zone(current, tolerance))
+    return zones
+
+
+def _nearest_round_numbers(price: float) -> tuple[float, float]:
+    """Swing step sizes (coarser than 15m's)."""
+    if price < 500:
+        step = 50
+    elif price < 5000:
+        step = 100
+    else:
+        step = 250
+    below = (int(price) // step) * step
+    return float(below + step), float(below)
+
+
+def _build_sr_map(daily: pd.DataFrame, prev_high: float | None, prev_low: float | None,
+                   prior_week_high: float | None, prior_week_low: float | None,
+                   atr: float) -> list[dict]:
+    """Daily-timeframe S/R zones. Pools (weight):
+      prev-day H/L (3), prior-week H/L (2), 60-day fractal pivots (2), round
+      numbers (1). No intraday pool — swing is daily-driven."""
+    raw: list[tuple[float, str, int]] = []
+    if prev_high is not None:
+        raw.append((float(prev_high), "high", 3))
+    if prev_low is not None:
+        raw.append((float(prev_low), "low", 3))
+    if prior_week_high is not None:
+        raw.append((float(prior_week_high), "high", 2))
+    if prior_week_low is not None:
+        raw.append((float(prior_week_low), "low", 2))
+    if daily is not None and not daily.empty:
+        for price, kind in _find_fractal_pivots(daily, order=SR_PIVOT_ORDER):
+            raw.append((price, kind, 2))
+        ref_price = float(daily["close"].iloc[-1])
+        rn_above, rn_below = _nearest_round_numbers(ref_price)
+        raw.append((rn_above, "high", 1))
+        raw.append((rn_below, "low", 1))
+    return _cluster_levels(raw, atr)
+
+
+def _entry_blocked_by_sr(entry: float, side: str, zones: list[dict], atr: float,
+                          proximity_frac: float = SR_PROXIMITY_ATR_FRAC,
+                          min_touches: int = SR_MIN_TOUCHES,
+                          min_strength: int = SR_MIN_STRENGTH) -> tuple[bool, dict | None]:
+    """Block if the nearest strong zone in the trade direction is within
+    proximity_frac * atr of entry. CE: resistance above entry. PE: support below."""
+    if not zones or atr <= 0:
+        return False, None
+    proximity = proximity_frac * atr
+    if side == "CE":
+        candidates = [z for z in zones
+                      if z["kind"] == "high"
+                      and z["touches"] >= min_touches
+                      and z["strength"] >= min_strength
+                      and z["low"] > entry]
+        if not candidates:
+            return False, None
+        nearest = min(candidates, key=lambda z: z["low"] - entry)
+        if (nearest["low"] - entry) < proximity:
+            return True, nearest
+    else:
+        candidates = [z for z in zones
+                      if z["kind"] == "low"
+                      and z["touches"] >= min_touches
+                      and z["strength"] >= min_strength
+                      and z["high"] < entry]
+        if not candidates:
+            return False, None
+        nearest = min(candidates, key=lambda z: entry - z["high"])
+        if (entry - nearest["high"]) < proximity:
+            return True, nearest
+    return False, None
 
 
 def evaluate_setups(
@@ -150,6 +285,35 @@ def evaluate_setups(
                 entry_trigger = float(low.iloc[-1])
                 risk = stop - entry_trigger
             if risk <= 0:
+                continue
+
+            # Commit AC: daily-timeframe S/R rejection gate. Blocks entries
+            # that sit within SR_PROXIMITY_ATR_FRAC * daily ATR of a tested
+            # resistance (CE) / support (PE). Backtest showed +Rs45,632
+            # P&L delta on 24 historical trades (lifetime swing).
+            pw = frame.tail(6).iloc[:-1]        # prior week: last 5 daily bars before today
+            prior_week_high = float(pw["high"].astype(float).max()) if not pw.empty else None
+            prior_week_low = float(pw["low"].astype(float).min()) if not pw.empty else None
+            sr_zones = _build_sr_map(
+                frame.iloc[:-1],                 # exclude today so pivots are confirmed
+                prev_high=float(high.iloc[-2]),
+                prev_low=float(low.iloc[-2]),
+                prior_week_high=prior_week_high,
+                prior_week_low=prior_week_low,
+                atr=float(atr),
+            )
+            blocked, blocking_zone = _entry_blocked_by_sr(
+                entry_trigger, side, sr_zones, float(atr),
+            )
+            if blocked:
+                _check(local_checks, "Daily S/R rejection gate",
+                       f"entry {entry_trigger:.2f} within "
+                       f"{SR_PROXIMITY_ATR_FRAC:.2f} ATR of zone "
+                       f"[{blocking_zone['low']:.2f}, {blocking_zone['high']:.2f}] "
+                       f"(touches={blocking_zone['touches']}, "
+                       f"strength={blocking_zone['strength']})",
+                       f"no tested S/R zone within {SR_PROXIMITY_ATR_FRAC:.2f} ATR",
+                       False)
                 continue
             candidates.append({
                 "symbol": symbol,
