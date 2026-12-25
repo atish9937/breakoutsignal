@@ -28,13 +28,14 @@ def load_dotenv(filename=".env"):
 load_dotenv()
 
 # ================= CONFIGURATION =================
-MODE = os.getenv("BOT_MODE", "TESTNET").upper()  # "TESTNET" or "LIVE"
+MODE = os.getenv("BOT_MODE", "ALERT").upper()  # "ALERT", "TESTNET", or "LIVE"
+IS_AUTO = MODE in ("TESTNET", "LIVE")
 
-DATA_URL = "https://api.india.delta.exchange"    # Always use Live public candles
+DATA_URL = "https://api.india.delta.exchange"  # Always use Live public candles
 TRADE_URL = (
-    "https://api.india.delta.exchange"
-    if MODE == "LIVE"
-    else "https://cdn-ind.testnet.deltaex.org"
+    "https://cdn-ind.testnet.deltaex.org"
+    if MODE == "TESTNET"
+    else "https://api.india.delta.exchange"
 )
 
 API_KEY = os.getenv("DELTA_API_KEY", "")
@@ -44,14 +45,16 @@ TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
 TG_CHANNEL_ID = os.getenv("TG_CHANNEL_ID", "")
 TG_HEARTBEAT = os.getenv("TG_HEARTBEAT", "true").lower() == "true"
 
+REF_EQUITY_USD = float(os.getenv("EQUITY_USD", "100"))
+LEVERAGE = int(os.getenv("LEVERAGE", "10"))
+
 SYMBOLS = ["BTCUSD", "ETHUSD", "SOLUSD"]
-RESOLUTION = "1h"       # 1-Hour timeframe
+RESOLUTION = "1h"
 BAR_SECONDS = 3600
-LEVERAGE = 10           # 10x leverage
-RISK_PCT = 0.005        # 0.5% equity risk per trade (floors at 1 contract on $100)
+RISK_PCT = 0.005       # 0.5% risk (floors at 1 contract on $100)
 INIT_SL_ATR = 2.5
 TRAIL_ATR = 3.0
-FILL_WAIT_SEC = 30      # Poll limit order for up to 30s before deferring to next hour
+FILL_WAIT_SEC = 30
 
 STATE_FILE = os.path.join(BASE_DIR, f"bot_state_1h_{MODE.lower()}.json")
 
@@ -83,7 +86,9 @@ def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             s = json.load(f)
+            s.setdefault("positions", {})
             s.setdefault("pending", {})
+            s.setdefault("trade_log", [])
             return s
     return {"positions": {}, "pending": {}, "trade_log": []}
 
@@ -100,7 +105,11 @@ def delta_request(base_url: str, method: str, path: str, params=None, payload=No
         query_str = "?" + "&".join(f"{k}={v}" for k, v in params.items())
     body_str = json.dumps(payload, separators=(",", ":")) if payload else ""
 
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "delta-squeeze-bot/1.0",
+    }
     if auth:
         ts = str(int(time.time()))
         sig_payload = method.upper() + ts + path + query_str + body_str
@@ -128,8 +137,8 @@ def delta_request(base_url: str, method: str, path: str, params=None, payload=No
 
 
 def get_product_info(symbol: str):
-    res = delta_request(TRADE_URL, "GET", f"/v2/products/{symbol}")
-    p = res["result"]
+    base = TRADE_URL if IS_AUTO else DATA_URL
+    p = delta_request(base, "GET", f"/v2/products/{symbol}")["result"]
     return {
         "id": int(p["id"]),
         "contract_value": float(p["contract_value"]),
@@ -138,26 +147,14 @@ def get_product_info(symbol: str):
 
 
 def get_best_quotes(symbol: str):
-    """Fetch live best bid & best ask from TRADE_URL for Post-Only limit pricing."""
-    res = delta_request(TRADE_URL, "GET", f"/v2/tickers/{symbol}")
-    q = res["result"].get("quotes", {})
+    base = TRADE_URL if IS_AUTO else DATA_URL
+    q = delta_request(base, "GET", f"/v2/tickers/{symbol}")["result"].get("quotes", {})
     return float(q["best_bid"]), float(q["best_ask"])
 
 
-def set_product_leverage(product_id: int, leverage: int):
-    try:
-        delta_request(
-            TRADE_URL,
-            "POST",
-            f"/v2/products/{product_id}/orders/leverage",
-            payload={"leverage": str(leverage)},
-            auth=True,
-        )
-    except Exception as e:
-        print(f"Leverage notice (product {product_id}): {e}")
-
-
 def get_equity_usd() -> float:
+    if not IS_AUTO:
+        return REF_EQUITY_USD
     res = delta_request(TRADE_URL, "GET", "/v2/wallet/balances", auth=True)
     for asset in res.get("result", []):
         if asset.get("asset_symbol") in ("USD", "USDT"):
@@ -173,24 +170,14 @@ def get_live_position_size(product_id: int) -> int:
     return 0
 
 
-def fetch_1h_candles(symbol: str, bars: int = 260) -> pd.DataFrame:
-    end_ts = int(time.time())
-    start_ts = end_ts - (bars * BAR_SECONDS)
-    res = delta_request(DATA_URL, "GET", "/v2/history/candles", params={
-        "symbol": symbol, "resolution": RESOLUTION, "start": start_ts, "end": end_ts
-    })
-    df = pd.DataFrame(res["result"])
-    df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
-    for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = df[col].astype(float)
-    df = df.drop_duplicates("time").sort_values("time").reset_index(drop=True)
-    return df.iloc[:-1].reset_index(drop=True)  # Drop currently forming 1H candle
-
-
-def round_tick(price: float, tick: float) -> str:
-    decimals = max(0, int(round(-np.log10(tick))))
-    rounded = round(round(price / tick) * tick, decimals)
-    return f"{rounded:.{decimals}f}"
+def set_product_leverage(product_id: int, leverage: int):
+    try:
+        delta_request(
+            TRADE_URL, "POST", f"/v2/products/{product_id}/orders/leverage",
+            payload={"leverage": str(leverage)}, auth=True,
+        )
+    except Exception as e:
+        print(f"Leverage notice (product {product_id}): {e}")
 
 
 def place_post_only_limit(product_id: int, side: str, size: int, limit_price: str):
@@ -224,6 +211,26 @@ def cancel_order(product_id: int, order_id: int):
         pass
 
 
+def fetch_1h_candles(symbol: str, bars: int = 260) -> pd.DataFrame:
+    end_ts = int(time.time())
+    start_ts = end_ts - (bars * BAR_SECONDS)
+    res = delta_request(DATA_URL, "GET", "/v2/history/candles", params={
+        "symbol": symbol, "resolution": RESOLUTION, "start": start_ts, "end": end_ts
+    })
+    df = pd.DataFrame(res["result"])
+    df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+    df = df.drop_duplicates("time").sort_values("time").reset_index(drop=True)
+    return df.iloc[:-1].reset_index(drop=True)  # Drop currently forming 1H candle
+
+
+def round_tick(price: float, tick: float) -> str:
+    decimals = max(0, int(round(-np.log10(tick))))
+    rounded = round(round(price / tick) * tick, decimals)
+    return f"{rounded:.{decimals}f}"
+
+
 # ================= STRATEGY INDICATORS =================
 def compute_signals(df: pd.DataFrame) -> pd.DataFrame:
     d = df.copy()
@@ -248,10 +255,12 @@ def compute_signals(df: pd.DataFrame) -> pd.DataFrame:
     return d
 
 
-# ================= MAIN 1H EXECUTION CYCLE =================
+# ================= MAIN 1H EXECUTION / ALERT CYCLE =================
 def run_cycle():
-    if not API_KEY or not API_SECRET:
-        raise RuntimeError("DELTA_API_KEY and DELTA_API_SECRET must be set in .env")
+    if MODE not in ("ALERT", "TESTNET", "LIVE"):
+        raise RuntimeError(f"Invalid BOT_MODE={MODE}. Must be ALERT, TESTNET, or LIVE.")
+    if IS_AUTO and (not API_KEY or not API_SECRET):
+        raise RuntimeError(f"BOT_MODE={MODE} requires DELTA_API_KEY and DELTA_API_SECRET in .env")
 
     state = load_state()
     equity = get_equity_usd()
@@ -264,12 +273,11 @@ def run_cycle():
             row = df.iloc[-1]
             pos = state["positions"].get(sym)
             pend = state["pending"].get(sym)
-            live_size = get_live_position_size(prod["id"])
+            live_size = get_live_position_size(prod["id"]) if IS_AUTO else (1 if pos else 0)
 
-            # 0. Check if a pending Post-Only Limit order from the prior hour filled or expired
-            if pend is not None:
+            # 0. [AUTO ONLY] Check pending Post-Only Limit order from prior hour
+            if IS_AUTO and pend is not None:
                 if live_size != 0:
-                    # Filled during the hour -> immediately attach exchange Stop Loss
                     side = pend["side"]
                     fill_px = pend["limit_price"]
                     risk_dist = pend["init_risk"]
@@ -290,20 +298,26 @@ def run_cycle():
                         f"Stop Loss: <b>{sl_str}</b> | Target: <b>Open (3.0x ATR Trail)</b>"
                     )
                 else:
-                    # Unfilled after 1 hour -> cancel stale order
                     cancel_order(prod["id"], pend["order_id"])
                     del state["pending"][sym]
                     send_telegram(f"⌛ <b>[{MODE}] {sym} {pend['side']} Limit Expired</b> (Unfilled after 1H — Cancelled)")
 
-            # 1. Manage existing open position
+            # 1. Manage open/tracked position
             if pos is not None:
-                if live_size == 0:
-                    if pos.get("sl_order_id"):
+                if IS_AUTO:
+                    is_closed = (live_size == 0)
+                else:
+                    is_closed = (pos["side"] == "LONG" and row["low"] <= pos["sl"]) or (
+                        pos["side"] == "SHORT" and row["high"] >= pos["sl"]
+                    )
+
+                if is_closed:
+                    if IS_AUTO and pos.get("sl_order_id"):
                         cancel_order(prod["id"], pos["sl_order_id"])
 
                     pnl_per_unit = (pos["sl"] - pos["entry"]) if pos["side"] == "LONG" else (pos["entry"] - pos["sl"])
                     pnl_r = pnl_per_unit / pos["init_risk"]
-                    est_usd = pnl_per_unit * pos["size"] * prod["contract_value"]
+                    est_usd = pnl_per_unit * pos.get("size", 1) * prod["contract_value"]
                     icon = "✅" if pnl_r >= 0 else "🛑"
                     label = "TRAILING STOP HIT (PROFIT)" if pnl_r >= 0 else "STOP LOSS HIT"
 
@@ -315,7 +329,7 @@ def run_cycle():
 
                     send_telegram(
                         f"{icon} <b>[{MODE}] {sym} {pos['side']} — {label}</b>\n"
-                        f"Entry: {pos['entry']:.2f} | Exit (SL): {pos['sl']:.2f}\n"
+                        f"Entry: {pos['entry']:.2f} | Exit (SL): <b>{pos['sl']:.2f}</b>\n"
                         f"Est. PnL: <b>{pnl_r:+.2f}R (${est_usd:+.2f})</b>"
                     )
                     status_lines.append(f"• {sym}: Closed ({pnl_r:+.2f}R)")
@@ -330,20 +344,26 @@ def run_cycle():
                     pos["extreme"] = min(pos["extreme"], float(row["low"]))
                     pos["sl"] = min(pos["sl"], pos["extreme"] + float(row["atr"]) * TRAIL_ATR)
 
-                if pos["sl"] != old_sl:
-                    new_sl_str = round_tick(pos["sl"], prod["tick_size"])
-                    if pos.get("sl_order_id"):
-                        cancel_order(prod["id"], pos["sl_order_id"])
-                    sl_side = "sell" if pos["side"] == "LONG" else "buy"
-                    sl_res = place_stop_loss(prod["id"], sl_side, abs(live_size), new_sl_str)
-                    pos["sl_order_id"] = sl_res["result"]["id"]
+                new_sl_str = round_tick(pos["sl"], prod["tick_size"])
+                if float(new_sl_str) != old_sl:
+                    pos["sl"] = float(new_sl_str)
+                    if IS_AUTO:
+                        if pos.get("sl_order_id"):
+                            cancel_order(prod["id"], pos["sl_order_id"])
+                        sl_side = "sell" if pos["side"] == "LONG" else "buy"
+                        sl_res = place_stop_loss(prod["id"], sl_side, abs(live_size), new_sl_str)
+                        pos["sl_order_id"] = sl_res["result"]["id"]
+                        action_txt = "Trail Updated"
+                    else:
+                        action_txt = "MOVE STOP LOSS"
+
                     send_telegram(
-                        f"🔄 <b>[{MODE}] {sym} {pos['side']} Trail Updated</b>\n"
+                        f"🔄 <b>[{MODE}] {sym} {pos['side']} — {action_txt}</b>\n"
                         f"SL: {old_sl:.2f} → <b>{new_sl_str}</b> | Close: {row['close']:.2f}"
                     )
-                status_lines.append(f"• {sym}: Open {pos['side']} (SL {pos['sl']:.2f})")
+                status_lines.append(f"• {sym}: {'Open' if IS_AUTO else 'Tracking'} {pos['side']} (SL {pos['sl']:.2f})")
 
-            # 2. Check for new 1H Squeeze + Trend breakout entry
+            # 2. Check for new 1H Squeeze + Trend breakout setup
             elif live_size == 0 and row["recent_squeeze"]:
                 long_sig = (row["close"] > row["ema200"]) and (row["close"] > row["donchian_high"])
                 short_sig = (row["close"] < row["ema200"]) and (row["close"] < row["donchian_low"])
@@ -351,56 +371,68 @@ def run_cycle():
                 if long_sig or short_sig:
                     side = "LONG" if long_sig else "SHORT"
                     risk_dist = float(row["atr"]) * INIT_SL_ATR
-                    risk_usd = equity * RISK_PCT
-                    contracts = max(1, int(risk_usd / (risk_dist * prod["contract_value"])))
+                    contracts = max(1, int((equity * RISK_PCT) / (risk_dist * prod["contract_value"])))
 
-                    # Ensure 10x leverage & fetch live top-of-book quote for Post-Only Limit
-                    set_product_leverage(prod["id"], LEVERAGE)
                     best_bid, best_ask = get_best_quotes(sym)
                     limit_px = best_bid if side == "LONG" else best_ask
                     limit_str = round_tick(limit_px, prod["tick_size"])
+                    sl = limit_px - risk_dist if side == "LONG" else limit_px + risk_dist
+                    sl_str = round_tick(sl, prod["tick_size"])
 
-                    order_res = place_post_only_limit(
-                        prod["id"], "buy" if side == "LONG" else "sell", contracts, limit_str
-                    )
-                    order_id = order_res["result"]["id"]
-
-                    # Poll up to FILL_WAIT_SEC for immediate Maker fill
-                    filled_size = 0
-                    for _ in range(FILL_WAIT_SEC // 5):
-                        time.sleep(5)
-                        filled_size = get_live_position_size(prod["id"])
-                        if filled_size != 0:
-                            break
-
-                    if filled_size != 0:
-                        sl = limit_px - risk_dist if side == "LONG" else limit_px + risk_dist
-                        sl_str = round_tick(sl, prod["tick_size"])
-                        sl_res = place_stop_loss(prod["id"], "sell" if side == "LONG" else "buy", abs(filled_size), sl_str)
-
+                    if not IS_AUTO:
+                        est_margin = (contracts * limit_px * prod["contract_value"]) / LEVERAGE
                         state["positions"][sym] = {
-                            "side": side, "entry": limit_px, "init_risk": risk_dist,
+                            "side": side, "entry": float(limit_str), "init_risk": risk_dist,
                             "sl": float(sl_str), "extreme": float(row["high"] if side == "LONG" else row["low"]),
-                            "size": abs(filled_size), "sl_order_id": sl_res["result"]["id"], "entry_time": str(row["time"]),
+                            "size": contracts, "entry_time": str(row["time"]),
                         }
                         send_telegram(
-                            f"🚀 <b>[{MODE}] {sym} {side} EXECUTED (Maker Limit)</b>\n"
-                            f"Fill: <b>{limit_str}</b> | Contracts: {abs(filled_size)} ({LEVERAGE}x)\n"
-                            f"Stop Loss: <b>{sl_str}</b> (2.5x ATR)\n"
-                            f"Target: <b>Open (3.0x ATR Trail)</b>"
+                            f"🔔 <b>[SETUP READY] {sym} — {side} (1H Squeeze)</b>\n"
+                            f"Suggested Limit: <b>{limit_str}</b> (Post-Only)\n"
+                            f"Initial Stop Loss: <b>{sl_str}</b> (2.5x ATR)\n"
+                            f"Target: <b>Open (3.0x ATR Trail)</b>\n"
+                            f"Size: <b>{contracts} contract(s)</b> (~${est_margin:.2f} margin @ {LEVERAGE}x)"
                         )
-                        status_lines.append(f"• {sym}: NEW {side} @ {limit_str}")
+                        status_lines.append(f"• {sym}: NEW {side} SETUP @ {limit_str}")
                     else:
-                        state["pending"][sym] = {
-                            "side": side, "order_id": order_id,
-                            "limit_price": float(limit_str), "init_risk": risk_dist, "size": contracts,
-                        }
-                        send_telegram(
-                            f"⏳ <b>[{MODE}] {sym} {side} LIMIT PLACED (Post-Only)</b>\n"
-                            f"Limit: <b>{limit_str}</b> | Contracts: {contracts} ({LEVERAGE}x)\n"
-                            f"Waiting for fill (auto-cancels next 1H if unfilled)."
+                        set_product_leverage(prod["id"], LEVERAGE)
+                        order_res = place_post_only_limit(
+                            prod["id"], "buy" if side == "LONG" else "sell", contracts, limit_str
                         )
-                        status_lines.append(f"• {sym}: Pending {side} Limit @ {limit_str}")
+                        order_id = order_res["result"]["id"]
+
+                        filled_size = 0
+                        for _ in range(FILL_WAIT_SEC // 5):
+                            time.sleep(5)
+                            filled_size = get_live_position_size(prod["id"])
+                            if filled_size != 0:
+                                break
+
+                        if filled_size != 0:
+                            sl_res = place_stop_loss(prod["id"], "sell" if side == "LONG" else "buy", abs(filled_size), sl_str)
+                            state["positions"][sym] = {
+                                "side": side, "entry": float(limit_str), "init_risk": risk_dist,
+                                "sl": float(sl_str), "extreme": float(row["high"] if side == "LONG" else row["low"]),
+                                "size": abs(filled_size), "sl_order_id": sl_res["result"]["id"], "entry_time": str(row["time"]),
+                            }
+                            send_telegram(
+                                f"🚀 <b>[{MODE}] {sym} {side} EXECUTED (Maker Limit)</b>\n"
+                                f"Fill: <b>{limit_str}</b> | Contracts: {abs(filled_size)} ({LEVERAGE}x)\n"
+                                f"Stop Loss: <b>{sl_str}</b> (2.5x ATR)\n"
+                                f"Target: <b>Open (3.0x ATR Trail)</b>"
+                            )
+                            status_lines.append(f"• {sym}: NEW {side} @ {limit_str}")
+                        else:
+                            state["pending"][sym] = {
+                                "side": side, "order_id": order_id,
+                                "limit_price": float(limit_str), "init_risk": risk_dist, "size": contracts,
+                            }
+                            send_telegram(
+                                f"⏳ <b>[{MODE}] {sym} {side} LIMIT PLACED (Post-Only)</b>\n"
+                                f"Limit: <b>{limit_str}</b> | Contracts: {contracts} ({LEVERAGE}x)\n"
+                                f"Waiting for fill (auto-cancels next 1H if unfilled)."
+                            )
+                            status_lines.append(f"• {sym}: Pending {side} Limit @ {limit_str}")
                 else:
                     status_lines.append(f"• {sym}: Squeeze ON (No breakout)")
             else:
@@ -413,8 +445,9 @@ def run_cycle():
     save_state(state)
 
     if TG_HEARTBEAT:
+        eq_str = f" (Eq: ${equity:,.2f})" if IS_AUTO else ""
         send_telegram(
-            f"📊 <b>[{MODE}] 1H Scan Complete</b> (Eq: ${equity:,.2f})\n" + "\n".join(status_lines)
+            f"📊 <b>[{MODE}] 1H Scan Complete</b>{eq_str}\n" + "\n".join(status_lines)
         )
 
 
