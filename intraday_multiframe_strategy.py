@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
+import math
 import os
 import sys
 
@@ -499,6 +501,123 @@ def _select_option(chain: dict, side: str, spot: float, symbol: str,
                default=None)
 
 
+# Commit AE: Dhan Super Order submission. One POST to /v2/super/orders
+# attaches entry + target + SL with server-side OCO. Replaces the plain
+# /v2/orders live path (which only submitted entry). Fallback preserved:
+# if Super Order rejects or delta missing, we skip live submission and
+# the paper system continues to track exits internally.
+
+# Floors used by the premium-conversion helper. Options can go to zero in
+# theory; Dhan rejects orders below the minimum tick (~Rs0.05 for F&O).
+MIN_SL_PREMIUM = 0.05
+MIN_TARGET_PREMIUM = 0.10
+SUPER_ORDER_TRAILING_JUMP = 0.0   # no trailing in first version; enable later if data supports
+
+
+def _estimate_premium_at(entry_ask: float, entry_underlying: float,
+                          level_underlying: float, delta: float, side: str) -> float:
+    """Delta-linear estimate of option premium when underlying reaches `level`.
+
+    Matches paper behaviour closely: paper decides exits from underlying levels
+    (stop_price / target_price). Super Order needs premium levels. This helper
+    translates one into the other via the option's captured delta at signal
+    time.
+
+    For CE: premium goes UP as underlying goes up (positive sensitivity).
+    For PE: premium goes UP as underlying goes down (negative sensitivity).
+
+    Returns the premium floored at MIN_SL_PREMIUM so Dhan never rejects a
+    sub-tick price. Does NOT account for gamma/vega/theta -- those drift the
+    estimate as time passes, but for a same-day intraday strategy the gap is
+    typically small (<= 10% of premium).
+    """
+    sign = 1 if side == "CE" else -1
+    delta_abs = abs(float(delta))
+    premium = float(entry_ask) + sign * delta_abs * (float(level_underlying) - float(entry_underlying))
+    return max(MIN_SL_PREMIUM, round(premium, 2))
+
+
+def _build_super_order_payload(signal: dict, client_id: str, day: dt.date) -> dict:
+    """Commit AE: build Dhan v2 Super Order payload with entry + target + SL.
+    Raises ValueError with a readable reason if the signal can't be submitted
+    (missing delta, implausible levels, premium cost over capital, etc.)."""
+    side = signal.get("side")
+    option = signal.get("option") or {}
+    if side not in ("CE", "PE"):
+        raise ValueError("side must be CE or PE")
+    security_id = option.get("security_id")
+    lot_size = option.get("lot_size")
+    ask = option.get("ask")
+    delta = option.get("delta")
+    if not security_id or not str(security_id).isdigit():
+        raise ValueError("option security_id unavailable")
+    if not isinstance(lot_size, int) or lot_size <= 0:
+        raise ValueError("valid option lot_size unavailable")
+    if not isinstance(ask, (int, float)) or not math.isfinite(ask) or ask <= 0:
+        raise ValueError("valid option ask price unavailable")
+    if not isinstance(delta, (int, float)) or not math.isfinite(delta) or delta == 0:
+        raise ValueError("option delta is required for Super Order SL/target conversion")
+    if ask * lot_size > core.CONFIG["capital"]:
+        raise ValueError("one-lot premium exceeds CONFIG['capital']")
+
+    entry_u = signal.get("underlying_entry")
+    stop_u = signal.get("underlying_stop")
+    target_u = signal.get("underlying_target")
+    if entry_u is None or stop_u is None or target_u is None:
+        raise ValueError("signal missing underlying_entry / underlying_stop / underlying_target")
+
+    stop_premium = _estimate_premium_at(ask, entry_u, stop_u, delta, side)
+    target_premium = _estimate_premium_at(ask, entry_u, target_u, delta, side)
+    if target_premium < MIN_TARGET_PREMIUM:
+        target_premium = MIN_TARGET_PREMIUM
+    # Dhan requires: stopLossPrice < entry (for BUY) < targetPrice. Enforce.
+    if stop_premium >= ask:
+        raise ValueError(f"computed SL premium {stop_premium:.2f} not below entry ask {ask:.2f}")
+    if target_premium <= ask:
+        raise ValueError(f"computed target premium {target_premium:.2f} not above entry ask {ask:.2f}")
+
+    signal_key = f"{day}:mf15m:{signal.get('symbol')}:{side}"
+    correlation_id = "mf" + hashlib.sha256(signal_key.encode("utf-8")).hexdigest()[:16]
+    return {
+        "dhanClientId": str(client_id),
+        "correlationId": correlation_id,
+        "transactionType": "BUY",
+        "exchangeSegment": "NSE_FNO",
+        "productType": "INTRADAY",
+        "orderType": "LIMIT",
+        "securityId": str(security_id),
+        "quantity": int(lot_size),
+        "price": round(float(ask), 2),
+        "targetPrice": round(float(target_premium), 2),
+        "stopLossPrice": round(float(stop_premium), 2),
+        "trailingJump": float(SUPER_ORDER_TRAILING_JUMP),
+    }
+
+
+def _submit_super_order(dh, signal: dict, day: dt.date) -> dict:
+    """Commit AE: submit the Super Order. Returns a state dict with status +
+    any order_id. Blocks (never raises) so live-order failures never break
+    the paper signal path."""
+    try:
+        payload = _build_super_order_payload(signal, dh.client_id, day)
+    except ValueError as exc:
+        return {"status": "BLOCKED", "reason": str(exc)}
+    try:
+        response = dh.place_super_order(payload)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}",
+                "correlation_id": payload["correlationId"]}
+    order_status = str(response.get("orderStatus") or "UNKNOWN")
+    return {
+        "status": "REJECTED" if order_status == "REJECTED" else "SUBMITTED",
+        "order_id": str(response.get("orderId") or ""),
+        "order_status": order_status,
+        "correlation_id": payload["correlationId"],
+        "sl_premium": payload["stopLossPrice"],
+        "target_premium": payload["targetPrice"],
+    }
+
+
 def scan(dh, master: pd.DataFrame, prep: dict, universe: dict[str, int],
          day: dt.date, now: dt.datetime, fired: set[str]) -> list[dict]:
     """Check the most recently completed 15-minute bar and notify only new signals."""
@@ -607,34 +726,28 @@ def scan(dh, master: pd.DataFrame, prep: dict, universe: dict[str, int],
         signal["header"] = "[15M SAME-DAY LONG-OPTION PAPER SIGNAL]"
         signal["status"] = "paper_entry_signal_sent"
         signal["live_orders_placed"] = False
-        # Commit AD: live-order submission path. Opt-in via ENABLE_LIVE_ORDERS
-        # env flag (default off). When enabled, submits one BUY LIMIT order
-        # per signal via core.submit_live_order (reused from breakout path).
-        # Paper tracking in option_positions continues regardless so exits
-        # keep being monitored. User must still manage exits in Dhan app -- no
-        # bracket orders, no auto-SL, no 15:15 forced-exit order yet.
+        # Commit AE: live-order submission via Dhan Super Order (entry + SL +
+        # target + server-side OCO in one POST). Opt-in via ENABLE_LIVE_ORDERS.
+        # Paper tracking in option_positions continues regardless -- the paper
+        # row and the live Super Order are independent. If Super Order can't
+        # be built (missing delta / implausible levels), the strategy still
+        # emits the paper signal and sets execution.status = "BLOCKED".
         live_enabled = (
             os.getenv("ENABLE_LIVE_ORDERS", "").strip().lower()
             in {"1", "true", "yes", "on"}
         )
         if live_enabled:
-            try:
-                # core.build_order_payload requires these two keys to validate.
-                signal["verdict"] = f"BUY_{signal['side']}"
-                signal["option"]["type"] = signal["side"]
-                state = core.submit_live_order(dh, signal, day)
-                signal["execution"] = state
-                signal["live_orders_placed"] = state.get("status") == "SUBMITTED"
-                signal["header"] = "[15M SAME-DAY LIVE-ORDER SIGNAL]"
-                signal["status"] = "live_entry_submitted" if signal["live_orders_placed"] \
-                                   else "live_entry_" + str(state.get("status", "FAILED")).lower()
-            except Exception as exc:  # noqa: BLE001
-                # Live submission MUST NOT block the paper signal; record failure
-                # on the signal and continue.
-                signal["execution"] = {"status": "ERROR", "reason": f"{type(exc).__name__}: {exc}"}
-                signal["live_orders_placed"] = False
-                print(f"15m live-order submit failed for {signal['symbol']} "
-                      f"{signal['side']}: {type(exc).__name__}: {exc}",
+            state = _submit_super_order(dh, signal, day)
+            signal["execution"] = state
+            signal["live_orders_placed"] = state.get("status") == "SUBMITTED"
+            signal["header"] = "[15M SAME-DAY LIVE-ORDER SIGNAL]"
+            signal["status"] = (
+                "live_entry_submitted" if signal["live_orders_placed"]
+                else "live_entry_" + str(state.get("status", "FAILED")).lower()
+            )
+            if state.get("status") != "SUBMITTED":
+                print(f"15m super-order submit NOT submitted for {signal['symbol']} "
+                      f"{signal['side']}: {state.get('status')}: {state.get('reason')}",
                       file=sys.stderr)
         fired.add(key)
         signal_path = core.OUT / f"{STRATEGY}_signals_{day}.jsonl"

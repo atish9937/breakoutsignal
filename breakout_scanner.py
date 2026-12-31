@@ -401,6 +401,19 @@ class Dhan:
     def rolling_option(self, body: dict) -> dict:
         return self._post("/charts/rollingoption", body, timeout=(10, 90))
 
+    def place_super_order(self, body: dict) -> dict:
+        """Commit AE: Dhan v2 Super Order — entry + target + SL + OCO in one POST.
+        Server-side OCO means we don't orchestrate SL/target as separate orders."""
+        response = self.s.post(API + "/super/orders", json=body, timeout=(10, 30))
+        response.raise_for_status()
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise RuntimeError("Dhan super order API returned invalid JSON") from exc
+        if not isinstance(result, dict) or not result.get("orderId"):
+            raise RuntimeError("Dhan super order API response did not include an orderId")
+        return result
+
     def place_order(self, body: dict) -> dict:
         """Submit a single order without automatic retries to avoid duplicate live orders."""
         response = self.s.post(API + "/orders", json=body, timeout=(10, 30))

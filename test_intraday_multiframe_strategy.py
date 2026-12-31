@@ -647,5 +647,203 @@ class LiveOrderGateTests(unittest.TestCase):
                 self.assertFalse(live, f"env value {value!r} should not enable live orders")
 
 
+class PremiumEstimationTests(unittest.TestCase):
+    """Commit AE: _estimate_premium_at converts underlying levels to option premium."""
+
+    def test_CE_underlying_up_moves_premium_up(self):
+        # CE, delta 0.5, underlying moves +10 from 120 -> 130.
+        # Expected premium ~= entry_ask + 0.5 * 10 = entry_ask + 5
+        premium = strategy._estimate_premium_at(
+            entry_ask=10.0, entry_underlying=120.0, level_underlying=130.0,
+            delta=0.5, side="CE",
+        )
+        self.assertAlmostEqual(premium, 15.0, places=2)
+
+    def test_CE_underlying_down_moves_premium_down(self):
+        premium = strategy._estimate_premium_at(
+            entry_ask=10.0, entry_underlying=120.0, level_underlying=115.0,
+            delta=0.5, side="CE",
+        )
+        self.assertAlmostEqual(premium, 7.5, places=2)
+
+    def test_PE_underlying_down_moves_premium_up(self):
+        # PE: when underlying DROPS, PE premium RISES.
+        premium = strategy._estimate_premium_at(
+            entry_ask=10.0, entry_underlying=120.0, level_underlying=115.0,
+            delta=0.5, side="PE",
+        )
+        self.assertAlmostEqual(premium, 12.5, places=2)
+
+    def test_PE_underlying_up_moves_premium_down(self):
+        premium = strategy._estimate_premium_at(
+            entry_ask=10.0, entry_underlying=120.0, level_underlying=125.0,
+            delta=0.5, side="PE",
+        )
+        self.assertAlmostEqual(premium, 7.5, places=2)
+
+    def test_premium_floored_at_MIN_SL_PREMIUM(self):
+        # Massive adverse move -- premium goes negative in linear estimate
+        premium = strategy._estimate_premium_at(
+            entry_ask=2.0, entry_underlying=120.0, level_underlying=100.0,
+            delta=0.5, side="CE",
+        )
+        self.assertEqual(premium, strategy.MIN_SL_PREMIUM)
+
+    def test_negative_delta_treated_as_absolute(self):
+        # PE deltas are reported as negative by some brokers; we take |delta|
+        # and apply sign via `side`.
+        premium = strategy._estimate_premium_at(
+            entry_ask=10.0, entry_underlying=120.0, level_underlying=115.0,
+            delta=-0.5, side="PE",
+        )
+        self.assertAlmostEqual(premium, 12.5, places=2)
+
+
+class SuperOrderPayloadTests(unittest.TestCase):
+    """Commit AE: _build_super_order_payload constructs a valid Dhan v2 payload."""
+
+    def _signal(self, side="CE"):
+        return {
+            "symbol": "BANKBARODA",
+            "side": side,
+            "underlying_entry": 120.0,
+            "underlying_stop": 118.0 if side == "CE" else 122.0,
+            "underlying_target": 124.0 if side == "CE" else 116.0,
+            "option": {
+                "security_id": "12345",
+                "lot_size": 1800,
+                "ask": 2.50,
+                "delta": 0.45,
+            },
+        }
+
+    def test_CE_payload_has_correct_fields_and_values(self):
+        with patch.dict(core.CONFIG, {"capital": 100000}):
+            payload = strategy._build_super_order_payload(
+                self._signal("CE"), "1109744132", dt.date(2026, 12, 31),
+            )
+        self.assertEqual(payload["transactionType"], "BUY")
+        self.assertEqual(payload["exchangeSegment"], "NSE_FNO")
+        self.assertEqual(payload["productType"], "INTRADAY")
+        self.assertEqual(payload["orderType"], "LIMIT")
+        self.assertEqual(payload["securityId"], "12345")
+        self.assertEqual(payload["quantity"], 1800)
+        self.assertEqual(payload["price"], 2.5)
+        # SL at underlying 118 (2 down) -> premium 2.5 + 0.45 * -2 = 1.6
+        self.assertAlmostEqual(payload["stopLossPrice"], 1.6, places=2)
+        # Target at underlying 124 (4 up) -> premium 2.5 + 0.45 * 4 = 4.3
+        self.assertAlmostEqual(payload["targetPrice"], 4.3, places=2)
+        # Correlation ID is deterministic
+        self.assertTrue(payload["correlationId"].startswith("mf"))
+
+    def test_PE_payload_computes_correct_premium_directions(self):
+        with patch.dict(core.CONFIG, {"capital": 100000}):
+            payload = strategy._build_super_order_payload(
+                self._signal("PE"), "1109744132", dt.date(2026, 12, 31),
+            )
+        # Entry 120, stop 122 (underlying up -> PE premium DOWN)
+        # SL = 2.5 - 0.45 * 2 = 1.6
+        self.assertAlmostEqual(payload["stopLossPrice"], 1.6, places=2)
+        # Target 116 (underlying down -> PE premium UP)
+        # Target = 2.5 + 0.45 * 4 = 4.3
+        self.assertAlmostEqual(payload["targetPrice"], 4.3, places=2)
+
+    def test_rejects_when_delta_missing(self):
+        sig = self._signal("CE")
+        sig["option"]["delta"] = None
+        with self.assertRaises(ValueError) as ctx:
+            strategy._build_super_order_payload(sig, "1109744132", dt.date(2026, 12, 31))
+        self.assertIn("delta", str(ctx.exception))
+
+    def test_rejects_when_security_id_missing(self):
+        sig = self._signal("CE")
+        sig["option"]["security_id"] = None
+        with self.assertRaises(ValueError):
+            strategy._build_super_order_payload(sig, "1109744132", dt.date(2026, 12, 31))
+
+    def test_rejects_when_lot_premium_exceeds_capital(self):
+        sig = self._signal("CE")
+        sig["option"]["ask"] = 1000.0   # 1800 lot * 1000 = 1.8L, over 1L capital
+        with patch.dict(core.CONFIG, {"capital": 100000}):
+            with self.assertRaises(ValueError) as ctx:
+                strategy._build_super_order_payload(sig, "1109744132", dt.date(2026, 12, 31))
+        self.assertIn("capital", str(ctx.exception).lower())
+
+    def test_rejects_when_stop_premium_not_below_entry(self):
+        # If delta is 0 (impossible but edge case), computed SL = entry ask -> invalid.
+        # Guard against this with explicit check in builder.
+        sig = self._signal("CE")
+        sig["option"]["delta"] = 0.0001   # tiny delta; computed SL ~= ask
+        sig["underlying_stop"] = 119.99   # nearly equal to entry 120
+        with patch.dict(core.CONFIG, {"capital": 100000}):
+            with self.assertRaises(ValueError) as ctx:
+                strategy._build_super_order_payload(sig, "1109744132", dt.date(2026, 12, 31))
+        self.assertIn("below entry", str(ctx.exception))
+
+
+class SuperOrderSubmissionTests(unittest.TestCase):
+    """Commit AE: _submit_super_order handles API responses + never raises."""
+
+    def _signal(self):
+        return {
+            "symbol": "BANKBARODA",
+            "side": "CE",
+            "underlying_entry": 120.0,
+            "underlying_stop": 118.0,
+            "underlying_target": 124.0,
+            "option": {
+                "security_id": "12345",
+                "lot_size": 1800,
+                "ask": 2.50,
+                "delta": 0.45,
+            },
+        }
+
+    def test_successful_submission_returns_submitted_state(self):
+        dh = Mock()
+        dh.client_id = "1109744132"
+        dh.place_super_order.return_value = {
+            "orderId": "72250101000012345",
+            "orderStatus": "TRANSIT",
+        }
+        with patch.dict(core.CONFIG, {"capital": 100000}):
+            state = strategy._submit_super_order(dh, self._signal(), dt.date(2026, 12, 31))
+        self.assertEqual(state["status"], "SUBMITTED")
+        self.assertEqual(state["order_id"], "72250101000012345")
+        self.assertIn("sl_premium", state)
+        self.assertIn("target_premium", state)
+
+    def test_rejected_response_returns_rejected_state(self):
+        dh = Mock()
+        dh.client_id = "1109744132"
+        dh.place_super_order.return_value = {
+            "orderId": "72250101000099999",
+            "orderStatus": "REJECTED",
+        }
+        with patch.dict(core.CONFIG, {"capital": 100000}):
+            state = strategy._submit_super_order(dh, self._signal(), dt.date(2026, 12, 31))
+        self.assertEqual(state["status"], "REJECTED")
+
+    def test_api_exception_returned_as_unknown_never_raises(self):
+        dh = Mock()
+        dh.client_id = "1109744132"
+        dh.place_super_order.side_effect = RuntimeError("Dhan is on fire")
+        with patch.dict(core.CONFIG, {"capital": 100000}):
+            # Must not raise -- paper signal must not be blocked by API failures
+            state = strategy._submit_super_order(dh, self._signal(), dt.date(2026, 12, 31))
+        self.assertEqual(state["status"], "UNKNOWN")
+        self.assertIn("RuntimeError", state["reason"])
+
+    def test_missing_delta_returns_blocked_state_never_raises(self):
+        dh = Mock()
+        dh.client_id = "1109744132"
+        sig = self._signal()
+        sig["option"]["delta"] = None
+        with patch.dict(core.CONFIG, {"capital": 100000}):
+            state = strategy._submit_super_order(dh, sig, dt.date(2026, 12, 31))
+        self.assertEqual(state["status"], "BLOCKED")
+        dh.place_super_order.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
