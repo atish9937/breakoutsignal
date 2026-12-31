@@ -79,27 +79,34 @@ def _completed(frame: pd.DataFrame, interval: int, now: dt.datetime) -> pd.DataF
 
 def _nifty_bias(dh, day: dt.date, now: dt.datetime) -> str:
     """Commit AD: lightweight Nifty daily bias using 5-min bars.
-    Returns 'UP' / 'DOWN' / 'FLAT'. On any fetch error returns 'FLAT' so the
-    15m scanner degrades to not-blocking rather than halting entirely."""
+    Returns 'UP' / 'DOWN' / 'FLAT'. On any NON-auth fetch error returns 'FLAT'
+    so the 15m scanner degrades to not-blocking rather than halting entirely.
+    DhanAuthError is re-raised so the main loop can handle token expiry
+    consistently with the rest of this module."""
     try:
         start = dt.datetime.combine(day - dt.timedelta(days=4), dt.time(9, 15), core.IST)
         n5 = dh.intraday(core.NIFTY_ID, start, now,
                          seg="IDX_I", inst="INDEX", interval=5)
-        if n5 is None or n5.empty or len(n5) < 22:
-            return "FLAT"
-        today = n5[n5.index.date == day]
-        if today.empty:
-            return "FLAT"
+    except core.DhanAuthError:
+        raise
+    except Exception:  # noqa: BLE001
+        return "FLAT"
+    if n5 is None or n5.empty or len(n5) < 22:
+        return "FLAT"
+    today = n5[n5.index.date == day]
+    if today.empty:
+        return "FLAT"
+    try:
         today_open = float(today["open"].iloc[0])
         ltp = float(n5["close"].iloc[-1])
         e9 = float(core.ema(n5["close"], 9).iloc[-1])
         e21 = float(core.ema(n5["close"], 21).iloc[-1])
-        if ltp > today_open and e9 > e21:
-            return "UP"
-        if ltp < today_open and e9 < e21:
-            return "DOWN"
-    except Exception:  # noqa: BLE001
-        pass
+    except (ValueError, TypeError, KeyError, IndexError):
+        return "FLAT"
+    if ltp > today_open and e9 > e21:
+        return "UP"
+    if ltp < today_open and e9 < e21:
+        return "DOWN"
     return "FLAT"
 
 
@@ -739,15 +746,20 @@ def scan(dh, master: pd.DataFrame, prep: dict, universe: dict[str, int],
         if live_enabled:
             state = _submit_super_order(dh, signal, day)
             signal["execution"] = state
-            signal["live_orders_placed"] = state.get("status") == "SUBMITTED"
-            signal["header"] = "[15M SAME-DAY LIVE-ORDER SIGNAL]"
-            signal["status"] = (
-                "live_entry_submitted" if signal["live_orders_placed"]
-                else "live_entry_" + str(state.get("status", "FAILED")).lower()
-            )
-            if state.get("status") != "SUBMITTED":
-                print(f"15m super-order submit NOT submitted for {signal['symbol']} "
-                      f"{signal['side']}: {state.get('status')}: {state.get('reason')}",
+            # Only when Dhan accepted the Super Order do we mark the signal as
+            # a live entry. For any failure (REJECTED/BLOCKED/UNKNOWN) we leave
+            # status at 'paper_entry_signal_sent' so monitor_positions keeps
+            # tracking the paper exit as if live submission never happened.
+            if state.get("status") == "SUBMITTED":
+                signal["live_orders_placed"] = True
+                signal["header"] = "[15M SAME-DAY LIVE-ORDER SIGNAL]"
+                signal["status"] = "live_entry_submitted"
+            else:
+                signal["live_orders_placed"] = False
+                # keep status = "paper_entry_signal_sent" (set earlier)
+                print(f"15m super-order NOT submitted for {signal['symbol']} "
+                      f"{signal['side']}: {state.get('status')}: {state.get('reason')} "
+                      f"- continuing as paper-only",
                       file=sys.stderr)
         fired.add(key)
         signal_path = core.OUT / f"{STRATEGY}_signals_{day}.jsonl"

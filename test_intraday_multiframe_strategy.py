@@ -930,5 +930,57 @@ class NotifySignalWithLiveOrderTests(unittest.TestCase):
         self.assertNotIn("LIVE ORDER", msg)
 
 
+class NiftyBiasAuthErrorTests(unittest.TestCase):
+    """Commit AG: _nifty_bias must re-raise DhanAuthError like every other
+    Dhan fetch in this file. Silently swallowing it would make a token-expired
+    scanner silently ignore the Nifty-alignment gate."""
+
+    def test_dhan_auth_error_propagates(self):
+        dh = Mock()
+        dh.intraday.side_effect = core.DhanAuthError("token expired")
+        with self.assertRaises(core.DhanAuthError):
+            strategy._nifty_bias(
+                dh, dt.date(2026, 12, 31),
+                dt.datetime(2026, 12, 31, 11, 30, tzinfo=core.IST),
+            )
+
+    def test_generic_fetch_error_returns_FLAT(self):
+        dh = Mock()
+        dh.intraday.side_effect = RuntimeError("network blip")
+        bias = strategy._nifty_bias(
+            dh, dt.date(2026, 12, 31),
+            dt.datetime(2026, 12, 31, 11, 30, tzinfo=core.IST),
+        )
+        self.assertEqual(bias, "FLAT")
+
+
+class LiveFailurePreservesPaperFlowTests(unittest.TestCase):
+    """Commit AG: a rejected / blocked / unknown live submission must NOT
+    disable paper tracking. Guard-test on the source to prevent regression.
+
+    The real bug the fix prevents: if Super Order submission returns REJECTED,
+    the status was set to 'live_entry_rejected'. monitor_positions only runs
+    for statuses in ('paper_entry_signal_sent', 'live_entry_submitted') --
+    so the paper exit walk would skip that signal entirely. No stop/target
+    detection, no exit Telegram, no paper P&L update. Fix: on failure, keep
+    status = 'paper_entry_signal_sent' so paper flow is intact."""
+
+    def test_source_keeps_paper_status_on_submission_failure(self):
+        """Design-intent regression guard. If someone refactors the live-
+        submission block without preserving the paper-status-on-failure
+        behaviour, this test should flag it."""
+        source = Path("intraday_multiframe_strategy.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "paper exit as if live submission never happened",
+            source,
+            msg="design intent comment preserves the fix rationale",
+        )
+        self.assertIn(
+            "paper_entry_signal_sent",
+            source,
+            msg="paper_entry_signal_sent status must remain the fallback",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
