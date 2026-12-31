@@ -52,6 +52,13 @@ SR_MIN_STRENGTH = 3                  # total weighted strength to count as "stro
 SR_PROXIMITY_ATR_FRAC = 0.50         # block entry within this * ATR of next strong zone
 SR_DAILY_LOOKBACK_DAYS = 25          # daily pivots sourced from this window
 
+# Commit AD: Nifty-bias alignment gate. Post-AB data (Dec 19-31 2026): CE
+# scored 20% WR (1W/4L, net -Rs3,231) vs PE at 56% WR (9W/7L, net +Rs15,439)
+# during a PE-dominant regime. All CE losses were time-exits (not stops) --
+# setups fired into weak uptrends without conviction. Reject CE when Nifty
+# daily is biased DOWN, reject PE when Nifty is biased UP. FLAT = allow both.
+REQUIRE_NIFTY_ALIGNMENT = True
+
 _hourly_cache: dict[tuple[str, int], tuple[pd.Timestamp, pd.DataFrame]] = {}
 # Commit AB: daily bars cached per (sid, session date) - fetched once per
 # session per symbol, reused across the 4 daily scan cycles.
@@ -66,6 +73,32 @@ def _completed(frame: pd.DataFrame, interval: int, now: dt.datetime) -> pd.DataF
         - dt.timedelta(minutes=interval)
     )
     return frame.loc[frame.index <= close_through]
+
+
+def _nifty_bias(dh, day: dt.date, now: dt.datetime) -> str:
+    """Commit AD: lightweight Nifty daily bias using 5-min bars.
+    Returns 'UP' / 'DOWN' / 'FLAT'. On any fetch error returns 'FLAT' so the
+    15m scanner degrades to not-blocking rather than halting entirely."""
+    try:
+        start = dt.datetime.combine(day - dt.timedelta(days=4), dt.time(9, 15), core.IST)
+        n5 = dh.intraday(core.NIFTY_ID, start, now,
+                         seg="IDX_I", inst="INDEX", interval=5)
+        if n5 is None or n5.empty or len(n5) < 22:
+            return "FLAT"
+        today = n5[n5.index.date == day]
+        if today.empty:
+            return "FLAT"
+        today_open = float(today["open"].iloc[0])
+        ltp = float(n5["close"].iloc[-1])
+        e9 = float(core.ema(n5["close"], 9).iloc[-1])
+        e21 = float(core.ema(n5["close"], 21).iloc[-1])
+        if ltp > today_open and e9 > e21:
+            return "UP"
+        if ltp < today_open and e9 < e21:
+            return "DOWN"
+    except Exception:  # noqa: BLE001
+        pass
+    return "FLAT"
 
 
 def _trend_side(daily: dict, hourly: pd.DataFrame, now: dt.datetime) -> str | None:
@@ -267,7 +300,14 @@ def _setup(symbol: str, side: str, candles: pd.DataFrame, now: dt.datetime,
            daily_bars: pd.DataFrame | None = None,
            prev_high: float | None = None, prev_low: float | None = None,
            prior_week_high: float | None = None,
-           prior_week_low: float | None = None) -> dict | None:
+           prior_week_low: float | None = None,
+           nifty_bias: str = "FLAT") -> dict | None:
+    # Commit AD: reject before any expensive computation when regime disagrees.
+    if REQUIRE_NIFTY_ALIGNMENT:
+        if side == "CE" and nifty_bias == "DOWN":
+            return None
+        if side == "PE" and nifty_bias == "UP":
+            return None
     candles = _completed(candles, 15, now)
     if len(candles) < 30:
         return None
@@ -469,6 +509,8 @@ def scan(dh, master: pd.DataFrame, prep: dict, universe: dict[str, int],
         return []
     candidates = []
     daily_stocks = prep.get("stocks") or {}
+    # Commit AD: compute once per scan cycle; cheap 5-min index fetch.
+    bias = _nifty_bias(dh, day, current)
     for symbol, security_id in universe.items():
         daily = daily_stocks.get(symbol)
         if not daily:
@@ -502,6 +544,7 @@ def scan(dh, master: pd.DataFrame, prep: dict, universe: dict[str, int],
             prev_low=prep_entry.get("prev_low"),
             prior_week_high=prep_entry.get("prior_week_high"),
             prior_week_low=prep_entry.get("prior_week_low"),
+            nifty_bias=bias,
         )
         if not signal:
             continue
@@ -564,6 +607,35 @@ def scan(dh, master: pd.DataFrame, prep: dict, universe: dict[str, int],
         signal["header"] = "[15M SAME-DAY LONG-OPTION PAPER SIGNAL]"
         signal["status"] = "paper_entry_signal_sent"
         signal["live_orders_placed"] = False
+        # Commit AD: live-order submission path. Opt-in via ENABLE_LIVE_ORDERS
+        # env flag (default off). When enabled, submits one BUY LIMIT order
+        # per signal via core.submit_live_order (reused from breakout path).
+        # Paper tracking in option_positions continues regardless so exits
+        # keep being monitored. User must still manage exits in Dhan app -- no
+        # bracket orders, no auto-SL, no 15:15 forced-exit order yet.
+        live_enabled = (
+            os.getenv("ENABLE_LIVE_ORDERS", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        if live_enabled:
+            try:
+                # core.build_order_payload requires these two keys to validate.
+                signal["verdict"] = f"BUY_{signal['side']}"
+                signal["option"]["type"] = signal["side"]
+                state = core.submit_live_order(dh, signal, day)
+                signal["execution"] = state
+                signal["live_orders_placed"] = state.get("status") == "SUBMITTED"
+                signal["header"] = "[15M SAME-DAY LIVE-ORDER SIGNAL]"
+                signal["status"] = "live_entry_submitted" if signal["live_orders_placed"] \
+                                   else "live_entry_" + str(state.get("status", "FAILED")).lower()
+            except Exception as exc:  # noqa: BLE001
+                # Live submission MUST NOT block the paper signal; record failure
+                # on the signal and continue.
+                signal["execution"] = {"status": "ERROR", "reason": f"{type(exc).__name__}: {exc}"}
+                signal["live_orders_placed"] = False
+                print(f"15m live-order submit failed for {signal['symbol']} "
+                      f"{signal['side']}: {type(exc).__name__}: {exc}",
+                      file=sys.stderr)
         fired.add(key)
         signal_path = core.OUT / f"{STRATEGY}_signals_{day}.jsonl"
         signal_path.parent.mkdir(parents=True, exist_ok=True)
