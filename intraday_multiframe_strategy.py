@@ -763,19 +763,39 @@ def scan(dh, master: pd.DataFrame, prep: dict, universe: dict[str, int],
 
 def notify_signal(signal: dict) -> None:
     option = signal["option"]
-    text = (
-        f"{signal['header']}\n"
+    lines = [
+        f"{signal['header']}",
         f"{signal['symbol']} {signal['side']} | {signal['expiry']} "
-        f"{option['selection']} {option['strike']}\n"
+        f"{option['selection']} {option['strike']}",
         f"Option bid/ask: {option['bid']:.2f}/{option['ask']:.2f}; "
-        f"spread {option['spread_pct']:.2f}% | premium {option['premium']:.2f}\n"
+        f"spread {option['spread_pct']:.2f}% | premium {option['premium']:.2f}",
         f"Underlying entry reference {signal['underlying_entry']:.2f} | "
         f"stop {signal['underlying_stop']:.2f} | target {signal['underlying_target']:.2f} "
-        f"(1:{RISK_REWARD:g})\n"
-        f"15m candle {signal['candle_time']} | relative volume {signal['relative_volume']:.2f}x\n"
-        f"Exit by {FORCED_EXIT:%H:%M} IST; no overnight holding. "
-        "Paper signal only; refresh quotes and validate before any decision."
-    )
+        f"(1:{RISK_REWARD:g})",
+        f"15m candle {signal['candle_time']} | relative volume {signal['relative_volume']:.2f}x",
+    ]
+    # Commit AE: surface live-order status when the Super Order path fired.
+    execution = signal.get("execution") or {}
+    exec_status = execution.get("status")
+    if exec_status == "SUBMITTED":
+        lines.append(
+            f"LIVE ORDER SUBMITTED | order_id {execution.get('order_id')} | "
+            f"SL premium {execution.get('sl_premium'):.2f} | "
+            f"target premium {execution.get('target_premium'):.2f}"
+        )
+        lines.append(
+            f"Dhan is managing SL+target via Super Order (OCO). "
+            f"Auto-flatten at {FORCED_EXIT:%H:%M} IST if neither fires."
+        )
+    elif exec_status in ("REJECTED", "BLOCKED", "UNKNOWN", "ERROR"):
+        reason = execution.get("reason") or execution.get("order_status") or "no detail"
+        lines.append(f"LIVE ORDER {exec_status}: {reason} - paper tracking continues")
+    else:
+        lines.append(
+            f"Exit by {FORCED_EXIT:%H:%M} IST; no overnight holding. "
+            "Paper signal only; refresh quotes and validate before any decision."
+        )
+    text = "\n".join(lines)
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if token and chat_id:
@@ -814,7 +834,10 @@ def monitor_positions(dh, day: dt.date, now: dt.datetime) -> list[dict]:
     exited = []
     changed = False
     for signal in signals:
-        if signal.get("status") != "paper_entry_signal_sent":
+        # Commit AE: paper exit tracking must run on BOTH paper-only entries and
+        # live-order entries. Live submission changes status to "live_entry_*"
+        # but the paper candle-walk still owns exit detection + P&L reporting.
+        if signal.get("status") not in ("paper_entry_signal_sent", "live_entry_submitted"):
             continue
         security_id = int(signal["underlying_security_id"])
         start = dt.datetime.combine(day, dt.time(9, 15), core.IST)

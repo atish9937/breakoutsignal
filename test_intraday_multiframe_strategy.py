@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -843,6 +844,90 @@ class SuperOrderSubmissionTests(unittest.TestCase):
             state = strategy._submit_super_order(dh, sig, dt.date(2026, 12, 31))
         self.assertEqual(state["status"], "BLOCKED")
         dh.place_super_order.assert_not_called()
+
+
+class PaperFlowStillWorksInLiveModeTests(unittest.TestCase):
+    """Commit AE: ensure the paper tracking + Telegram flow is not broken by
+    the new live-order status values. The live Super Order is independent
+    from paper tracking; paper must keep running."""
+
+    def test_monitor_positions_filter_accepts_live_entry_submitted(self):
+        """Live-mode entries use status='live_entry_submitted'. The paper exit
+        monitor used to filter on 'paper_entry_signal_sent' only, which would
+        silently stop tracking exits on live-mode entries. This test guards
+        against regression of that filter."""
+        # Read the source and assert it contains the fixed filter clause.
+        source = Path("intraday_multiframe_strategy.py").read_text(encoding="utf-8")
+        self.assertIn(
+            '("paper_entry_signal_sent", "live_entry_submitted")',
+            source,
+            msg="monitor_positions must track exits on both paper and live entries",
+        )
+
+
+class NotifySignalWithLiveOrderTests(unittest.TestCase):
+    """Commit AE: Telegram message shows live-order status when a Super Order fired."""
+
+    def _base_signal(self):
+        return {
+            "header": "[15M SAME-DAY LIVE-ORDER SIGNAL]",
+            "symbol": "BANKBARODA", "side": "CE",
+            "expiry": "2026-12-31",
+            "option": {"selection": "ATM", "strike": 118.0,
+                       "bid": 2.45, "ask": 2.50, "spread_pct": 2.0, "premium": 2.48},
+            "underlying_entry": 120.0, "underlying_stop": 118.0,
+            "underlying_target": 124.0,
+            "candle_time": "2026-12-31T10:05:00+05:30",
+            "relative_volume": 1.8,
+        }
+
+    def _captured_message(self, signal):
+        sent = []
+        with patch.object(core, "send_telegram_message",
+                          side_effect=lambda t, c, m: sent.append(m)), \
+             patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "x", "TELEGRAM_CHAT_ID": "y"}):
+            strategy.notify_signal(signal)
+        return sent[0] if sent else ""
+
+    def test_submitted_status_shows_order_id_and_premiums(self):
+        sig = self._base_signal()
+        sig["execution"] = {
+            "status": "SUBMITTED",
+            "order_id": "72260101000012345",
+            "sl_premium": 1.60,
+            "target_premium": 4.30,
+        }
+        msg = self._captured_message(sig)
+        self.assertIn("LIVE ORDER SUBMITTED", msg)
+        self.assertIn("72260101000012345", msg)
+        self.assertIn("1.60", msg)
+        self.assertIn("4.30", msg)
+        self.assertIn("Super Order (OCO)", msg)
+        self.assertNotIn("Paper signal only", msg)
+
+    def test_rejected_status_shown_with_reason(self):
+        sig = self._base_signal()
+        sig["execution"] = {"status": "REJECTED", "order_status": "REJECTED",
+                            "reason": "Dhan did not accept"}
+        msg = self._captured_message(sig)
+        self.assertIn("LIVE ORDER REJECTED", msg)
+        self.assertIn("paper tracking continues", msg)
+
+    def test_blocked_status_shown_with_reason(self):
+        sig = self._base_signal()
+        sig["execution"] = {"status": "BLOCKED",
+                            "reason": "option delta is required"}
+        msg = self._captured_message(sig)
+        self.assertIn("LIVE ORDER BLOCKED", msg)
+        self.assertIn("delta", msg)
+
+    def test_paper_only_signal_keeps_old_footer(self):
+        # No execution key -> paper-only mode. Old message footer must remain.
+        sig = self._base_signal()
+        sig["header"] = "[15M SAME-DAY LONG-OPTION PAPER SIGNAL]"
+        msg = self._captured_message(sig)
+        self.assertIn("Paper signal only", msg)
+        self.assertNotIn("LIVE ORDER", msg)
 
 
 if __name__ == "__main__":
